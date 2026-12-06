@@ -4,7 +4,7 @@ use super::*;
 use crate::sprite::{PalSize, PalSpriteInfo};
 use std::io::{Error, ErrorKind, Result};
 
-const BINDING_CAP: usize = SAVE_SPRITE_CAP * 2 + 2;
+const BINDING_CAP: usize = SAVE_SPRITE_CAP * 2 + 4;
 
 #[derive(Clone, Debug, Default)]
 pub(in crate::runtime) struct SavedActions {
@@ -17,7 +17,7 @@ pub(in crate::runtime) struct SavedActions {
 #[derive(Clone, Debug)]
 pub(super) struct SavedBinding {
     pub(super) token: SpriteHandle,
-    // 0: sprite slot, 1: button group/index, 2/3: ADV body/name.
+    // 0: scene slot, 1: button group/index, 2/3: ADV body/name, 4/5: base/wait.
     target: [i32; 3],
     base: PalSpriteInfo,
 }
@@ -67,7 +67,9 @@ impl ScriptRuntime {
                     .map(|(&(g, i), e)| (e.handle, [1, g, i])),
             )
             .chain(self.text_state.sprite.map(|h| (h, [2, 0, 0])))
-            .chain(self.text_state.name_sprite.map(|h| (h, [3, 0, 0])));
+            .chain(self.text_state.name_sprite.map(|h| (h, [3, 0, 0])))
+            .chain(self.text_state.base_sprite.map(|h| (h, [4, 0, 0])))
+            .chain(self.text_state.wait_sprite.map(|h| (h, [5, 0, 0])));
         for (handle, target) in targets {
             if let Some(sprite) = sprites.get(handle) {
                 let token = SpriteHandle(u32::MAX - bindings.len() as u32);
@@ -141,7 +143,7 @@ impl ScriptRuntime {
         self.submit_action_lanes(sprites, temporary, true);
     }
 
-    pub(super) fn restore_pending_action_bindings(&mut self, sprites: &mut SpriteSystem) {
+    pub(in crate::runtime) fn restore_pending_action_bindings(&mut self, sprites: &mut SpriteSystem) {
         if self.action_state.pending_bindings.is_empty() {
             return;
         }
@@ -153,6 +155,8 @@ impl ScriptRuntime {
                 1 => self.game_buttons.get(&(a, b)).map(|e| e.handle),
                 2 => self.text_state.sprite,
                 3 => self.text_state.name_sprite,
+                4 => self.text_state.base_sprite,
+                5 => self.text_state.wait_sprite,
                 _ => None,
             };
             if let Some(sprite) = handle.and_then(|h| sprites.get_mut(h)) {
@@ -485,7 +489,7 @@ pub(in crate::runtime) fn read(reader: &mut impl Read, version: u32) -> Result<S
             return Err(invalid());
         }
         let target = [
-            count(reader, 3)? as i32,
+            count(reader, 5)? as i32,
             read_i32_from(reader)?,
             read_i32_from(reader)?,
         ];

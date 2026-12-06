@@ -4,6 +4,23 @@
 use super::{PalRect, SpriteHandle, SpriteSystem};
 
 impl SpriteSystem {
+    /// PalCopySpriteToSpriteRGB copies the complete DWORD, including alpha.
+    /// Keep geometry and visibility unchanged while invalidating texture data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_sprite_rgba(&mut self, destination: SpriteHandle, dx: i32, dy: i32,
+        source: SpriteHandle, sx: i32, sy: i32, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 { return false; }
+        let (Some(right), Some(bottom)) = (dx.checked_add(width), dy.checked_add(height)) else {
+            return false;
+        };
+        let rect = PalRect::new(dx, dy, right, bottom);
+        let mut copied = true;
+        for channel in 0..4 {
+            copied &= self.channel_copy_ex(destination, &rect, channel, source, sx, sy, channel, 0);
+        }
+        copied
+    }
+
     /// Arena adapter for the reviewed eight-word native contract. Aliased
     /// surfaces are traversed in place, including overlap feedback.
     #[allow(clippy::too_many_arguments)]
@@ -95,5 +112,28 @@ impl SpriteSystem {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod rgb_tests {
+    use super::*;
+    use crate::sprite::PalVec3;
+
+    #[test]
+    fn rgba_copy_keeps_alpha_overlap_feedback_and_bounded_coordinates() {
+        let mut sprites = SpriteSystem::new();
+        let input: Vec<u8> = (1..=4).flat_map(|i| [i, i+10, i+20, i+30]).collect();
+        let handle = sprites.create_rgba_sprite(4, 1, input.clone(), PalVec3::default(), 0, "").unwrap();
+        let id = sprites.get(handle).unwrap().surface;
+        let generation = sprites.surface(id).unwrap().generation;
+        assert!(sprites.copy_sprite_rgba(handle, 1, 0, handle, 0, 0, 3, 1));
+        assert_eq!(sprites.surface(id).unwrap().pixels.as_ref(), &input[..4].repeat(4));
+        assert!(sprites.surface(id).unwrap().generation > generation);
+        let after = sprites.surface(id).unwrap().pixels.clone();
+        assert!(!sprites.copy_sprite_rgba(handle, i32::MAX, 0, handle, 0, 0, 2, 1));
+        assert!(!sprites.copy_sprite_rgba(handle, 0, 0, handle, i32::MIN, 0, 1, 1));
+        assert!(!sprites.copy_sprite_rgba(handle, 0, 0, handle, 0, 0, 0, 1));
+        assert_eq!(sprites.surface(id).unwrap().pixels, after);
     }
 }

@@ -123,6 +123,7 @@ fn submit_messagebox_result(handle: *mut c_void, request_id: u64, value: i64) {
 }
 
 fn report_host_error(handle: *mut c_void, message: &str) -> i32 {
+    eprintln!("sena_host_error: {message}");
     let dispatch = {
         let Some(host) = host_from_handle(handle) else {
             return 2;
@@ -368,6 +369,20 @@ pub unsafe extern "C" fn sena_host_create(
     width: u32,
     height: u32,
 ) -> *mut c_void {
+    sena_host_create_with_overlays(game_root_utf8, nls_utf8, lang_utf8, width, height, ptr::null(), ptr::null())
+}
+
+/// Explicit read-only resource layers; roots and the optional face are game-relative.
+#[no_mangle]
+pub unsafe extern "C" fn sena_host_create_with_overlays(
+    game_root_utf8: *const c_char,
+    nls_utf8: *const c_char,
+    lang_utf8: *const c_char,
+    width: u32,
+    height: u32,
+    overlay_roots_utf8: *const c_char,
+    overlay_font_utf8: *const c_char,
+) -> *mut c_void {
     let game_root = match path_from_cstr(game_root_utf8) {
         Ok(path) => path,
         Err(err) => {
@@ -375,9 +390,22 @@ pub unsafe extern "C" fn sena_host_create(
             return ptr::null_mut();
         }
     };
+    let overlay_roots: Vec<String> = string_from_cstr(overlay_roots_utf8)
+        .filter(|paths| !paths.is_empty()).map(|paths| paths.split('\n').map(str::to_owned).collect()).unwrap_or_default();
+    let safe = |path: &str| !path.is_empty() && path.len() <= 240 && !path.chars().any(char::is_control) && !path.starts_with('/') && !path.contains(['\\', ':']) &&
+        path.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+    if overlay_roots.len() > 62 || overlay_roots.iter().any(|path| !safe(path)) { return ptr::null_mut(); }
+    let overlay_font = string_from_cstr(overlay_font_utf8).filter(|path| !path.is_empty());
+    if overlay_font.as_ref().is_some_and(|path| !safe(path) || !overlay_roots.iter().any(|root| path.starts_with(&format!("{root}/")))) {
+        return ptr::null_mut();
+    }
+    let font_file = overlay_font.map(|path| game_root.join(path));
+    let roots = overlay_roots.iter().map(|path| game_root.join(path)).collect();
     let nls = nls_from_cstr(nls_utf8);
     let lang = lang_from_cstr(lang_utf8);
     init_android_diagnostics();
+    #[cfg(target_os = "emscripten")]
+    crate::web_diagnostics::init();
     log::info!(
         "sena_host_create: root={} nls={nls:?} lang={lang:?} surface={}x{}",
         game_root.display(),
@@ -386,6 +414,8 @@ pub unsafe extern "C" fn sena_host_create(
     );
     let config = crate::EngineConfig {
         game_root: Some(game_root),
+        font_file: font_file.or_else(|| cfg!(target_os = "emscripten").then(|| PathBuf::from("/font.ttf"))),
+        overlay_roots: roots,
         nls,
         lang,
         ..Default::default()
@@ -521,6 +551,15 @@ pub extern "C" fn sena_host_step(handle: *mut c_void, dt_ms: u32) -> i32 {
         return report_host_error(handle, &frame.runtime_status.to_string());
     }
     let terminal = runtime_status_is_terminal(&frame.runtime_status);
+    #[cfg(target_os = "emscripten")]
+    if terminal {
+        eprintln!("sena_host_step terminal: {}", frame.runtime_status);
+    }
+    #[cfg(target_os = "emscripten")]
+    if terminal && !matches!(frame.runtime_status, RuntimeStatus::Halted { .. }) {
+        eprintln!("sena_host_step: {}", frame.runtime_status);
+        return report_host_error(handle, &frame.runtime_status.to_string());
+    }
     host.engine.input_begin_frame();
     host.last_status = if terminal { 1 } else { 0 };
     host.last_status
@@ -534,6 +573,21 @@ pub extern "C" fn sena_host_resize(handle: *mut c_void, width: u32, height: u32)
             height: height.max(1),
         });
     }
+}
+
+#[no_mangle]
+pub extern "C" fn sena_host_set_sound_api(handle: *mut c_void, mode: i32) -> i32 {
+    let preloaded = match mode {
+        0 => None,
+        1 => Some(false),
+        2 => Some(true),
+        _ => return 0,
+    };
+    let Some(host) = host_from_handle(handle) else {
+        return 0;
+    };
+    host.engine.set_sound_api(preloaded);
+    1
 }
 
 #[no_mangle]
@@ -1166,6 +1220,14 @@ pub unsafe extern "C" fn sena_audio_render_i16(sink: *mut c_void, output: *mut i
 pub unsafe extern "C" fn sena_audio_sink_destroy(sink: *mut c_void) {
     if !sink.is_null() {
         drop(Box::from_raw(sink as *mut crate::audio::host_backend::AudioSink));
+    }
+}
+
+/// Mouse buttons for native controller cursors: 0 left, 1 right, 2 middle.
+#[no_mangle]
+pub extern "C" fn sena_host_mouse_move(handle: *mut c_void, x: f64, y: f64) {
+    if let Some(host) = host_from_handle(handle) {
+        host.engine.handle_event(PalEvent::Input(InputEvent::CursorMoved { x, y }));
     }
 }
 

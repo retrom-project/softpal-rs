@@ -26,6 +26,8 @@ pub struct LoadedAsset {
 pub struct ResourceManager {
     root: PathBuf,
     nls: Nls,
+    archive_nls: Nls,
+    overlay_roots: Vec<PathBuf>,
     paths: Vec<String>,
     pacs: HashMap<PathBuf, PacArchive>,
     language_archive: Option<String>,
@@ -37,6 +39,8 @@ impl ResourceManager {
         Self {
             root: root.into(),
             nls,
+            archive_nls: Nls::ShiftJis,
+            overlay_roots: Vec::new(),
             paths: Vec::new(),
             pacs: HashMap::new(),
             language_archive: None,
@@ -73,7 +77,19 @@ impl ResourceManager {
         language_archive: Option<&str>,
         last_path_wins: bool,
     ) -> Result<Self> {
+        Self::bootstrap_with_overlays(root, nls, language_archive, last_path_wins, &[])
+    }
+
+    /// Ordered resource layers are explicit and never discovered below metadata.
+    pub fn bootstrap_with_overlays(
+        root: impl Into<PathBuf>,
+        nls: Nls,
+        language_archive: Option<&str>,
+        last_path_wins: bool,
+        overlay_roots: &[PathBuf],
+    ) -> Result<Self> {
         let mut manager = Self::new(root, nls);
+        manager.overlay_roots = overlay_roots.to_vec();
         manager.language_archive = language_archive.map(str::to_owned);
         manager.last_path_wins = last_path_wins;
         manager.select_archive_profile(0)?;
@@ -89,13 +105,13 @@ impl ResourceManager {
         let archive = match self.open("archive.dat") {
             Ok(asset) => asset,
             Err(AssetError::AssetNotFound { .. }) => {
-                let key = make_pac_key("archive.dat", self.nls)?;
+                let key = make_pac_key("archive.dat", self.archive_nls)?;
                 self.try_open_in_base("csv", "archive.dat", &key)?
                     .ok_or_else(|| AssetError::AssetNotFound { name: "archive.dat".into() })?
             }
             Err(err) => return Err(err),
         };
-        let paths = parse_archive_dat_profile(&archive.bytes, self.nls, profile)?;
+        let paths = parse_archive_dat_profile(&archive.bytes, self.archive_nls, profile)?;
         if let Some(list) = self.language_archive.clone().filter(|_| !self.last_path_wins) {
             self.add_archive_paths(&list)?;
         }
@@ -125,7 +141,7 @@ impl ResourceManager {
             Err(AssetError::AssetNotFound { .. }) => return Ok(false),
             Err(err) => return Err(err),
         };
-        for path in parse_archive_dat_paths(&list.bytes, self.nls)? {
+        for path in parse_archive_dat_paths(&list.bytes, self.archive_nls)? {
             self.add_path(path);
         }
         Ok(true)
@@ -134,6 +150,8 @@ impl ResourceManager {
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    pub fn has_overlays(&self) -> bool { !self.overlay_roots.is_empty() }
 
     pub fn nls(&self) -> Nls {
         self.nls
@@ -145,7 +163,7 @@ impl ResourceManager {
 
     pub fn add_path(&mut self, path: impl AsRef<str>) {
         let normalized = normalize_relative_path(path.as_ref());
-        if normalized.is_empty() {
+        if normalized.is_empty() || is_metadata_path(&normalized) {
             return;
         }
         if self.last_path_wins {
@@ -169,7 +187,14 @@ impl ResourceManager {
     }
 
     pub fn open(&mut self, name: &str) -> Result<LoadedAsset> {
-        let key = make_pac_key(name, self.nls)?;
+        if is_metadata_path(name) || unsafe_relative(name) {
+            return Err(AssetError::AssetNotFound { name: name.to_owned() });
+        }
+        // Display encoding never changes the original PAC member-name key.
+        let key = make_pac_key(name, self.archive_nls)?;
+        if let Some(asset) = self.open_overlay(name, &key)? {
+            return Ok(asset);
+        }
 
         let mut paths = self.paths.clone();
         if self.last_path_wins {
@@ -202,6 +227,36 @@ impl ResourceManager {
 
     pub fn list_loaded_pacs(&self) -> impl Iterator<Item = &PacArchive> {
         self.pacs.values()
+    }
+
+    fn open_overlay(&mut self, name: &str, key: &PacKey) -> Result<Option<LoadedAsset>> {
+        let mut paths = self.paths.clone();
+        if self.last_path_wins { paths.reverse(); }
+        let roots = self.overlay_roots.clone();
+        // All loose resources win over every active archive, including archives
+        // in a higher-priority layer. The original mount is considered last.
+        for root in &roots {
+            for base in std::iter::once("").chain(paths.iter().map(String::as_str)) {
+                if unsafe_relative(base) { continue; }
+                let loose = join_pal_path(&join_pal_path(root, base), name);
+                if vfs::is_file(&loose) {
+                    return Ok(Some(LoadedAsset { name: name.to_owned(), bytes: vfs::read_all(&loose)?,
+                        source: AssetSource::Loose { path: loose } }));
+                }
+            }
+        }
+        for root in &roots {
+            for base in &paths {
+                if unsafe_relative(base) { continue; }
+                let pac_path = append_pac_extension(&join_pal_path(root, base));
+                if !vfs::is_file(&pac_path) { continue; }
+                if let Some(bytes) = self.ensure_pac_loaded(&pac_path)?.read_key(key)? {
+                    return Ok(Some(LoadedAsset { name: name.to_owned(), bytes,
+                        source: AssetSource::Pac { pac_path, key: *key } }));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn try_open_in_base(
@@ -317,4 +372,13 @@ fn append_pac_extension(path: &Path) -> PathBuf {
 fn has_parent_dir(path: &Path) -> bool {
     path.components()
         .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn unsafe_relative(path: &str) -> bool {
+    path.starts_with(['/', '\\']) || path.contains(':') ||
+        path.split(['/', '\\']).any(|part| part == "..")
+}
+
+fn is_metadata_path(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| part.eq_ignore_ascii_case(".retrom"))
 }

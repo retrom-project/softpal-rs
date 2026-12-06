@@ -30,6 +30,11 @@ void *sena_host_create(
     const char *lang_utf8,
     uint32_t width,
     uint32_t height);
+/* Ordered read-only overlay roots encoded as newline-separated UTF-8 paths. The optional
+ * font is game-relative and must belong to one active root. */
+void *sena_host_create_with_overlays(const char *game_root_utf8,
+    const char *nls_utf8, const char *lang_utf8, uint32_t width, uint32_t height,
+    const char *overlay_roots_utf8, const char *overlay_font_utf8);
 /* Diagnostic checkpoints include full-size shared sprites. Load only before
  * the first host step. Both functions return 1 on success, 0 on failure. */
 int32_t sena_host_save_checkpoint(void *handle, int32_t slot);
@@ -44,6 +49,9 @@ uint32_t sena_host_frame_height(void *handle);
 uint64_t sena_host_frame_generation(void *handle);
 void sena_host_destroy(void *handle);
 void sena_host_mouse_button(void *handle, uint32_t button, int32_t pressed);
+/* Select before the first step: 0=auto, 1=combined SE load/play, 2=preloaded SE.
+ * Returns 1 on success, 0 for a null handle or invalid mode. */
+int32_t sena_host_set_sound_api(void *handle, int32_t mode);
 /* Scene mode skips full-frame CPU composition. Texture pointers remain valid
  * until the next step, mode change or destroy. Upload before advancing the host.
  * Texture id 0 in a draw denotes a solid white texture. Quads use logical
@@ -62,7 +70,17 @@ typedef struct SenaSceneDraw {
     uint32_t render_mode;
     uint32_t blend_disabled, texture_rgb;
 } SenaSceneDraw;
+typedef struct SenaSceneCrossfade {
+    uint64_t texture_id, generation;
+    float bounds[4]; /* logical x/y/width/height */
+    SenaSceneDraw layers[2];
+} SenaSceneCrossfade;
 void sena_host_set_scene_rendering(void *handle, int32_t enabled);
+/* Opt in after implementing the borrowed crossfade descriptors. Without this
+ * call existing scene consumers continue receiving materialized RGBA images. */
+void sena_host_set_scene_gpu_crossfades(void *handle, int32_t enabled);
+size_t sena_host_scene_crossfade_count(void *handle);
+int32_t sena_host_scene_crossfade(void *handle, size_t index, SenaSceneCrossfade *out);
 size_t sena_host_scene_texture_count(void *handle);
 size_t sena_host_scene_draw_count(void *handle);
 int32_t sena_host_scene_texture(void *handle, size_t index, SenaSceneTexture *out);

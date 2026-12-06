@@ -879,6 +879,7 @@ pub(crate) fn build_engine(config: &SenaConfig) -> anyhow::Result<Engine> {
     let engine_config=EngineConfig {
         game_root: config.game_root.clone(),
         nls: config.nls,
+        overlay_roots: Vec::new(),
         lang: config.lang,
         font_file: config.font_file.clone(),
         script_runtime: ScriptRuntimeConfig {

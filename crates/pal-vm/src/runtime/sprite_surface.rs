@@ -87,7 +87,7 @@ impl ScriptRuntime {
     }
 }
 
-fn parse_paint_color(value: &str) -> Option<u32> {
+pub(super) fn parse_paint_color(value: &str) -> Option<u32> {
     // sub_4259C0 skips the resource marker and sub_44E370 parses raw hex.
     // Six digits do not imply an opaque alpha byte in this API.
     let hex = value.strip_prefix('#')?;
@@ -112,6 +112,7 @@ fn parse_paint_color(value: &str) -> Option<u32> {
 pub(super) fn write_sprite_options(
     out: &mut Vec<u8>,
     sprites: &[SavedSprite],
+    surfaces: &mut progress_codec::SurfaceWriter<'_>,
 ) -> std::io::Result<()> {
     let sprites = sprites
         .iter()
@@ -122,7 +123,10 @@ pub(super) fn write_sprite_options(
     for sprite in sprites {
         write_i32(out, sprite.slot)?;
         write_u32(out, sprite.option_type)?;
-        write_bytes(out, &sprite.option_backup, CHECKPOINT_SPRITE_BYTES_CAP)?;
+        write_u32(out, u32::from(!sprite.option_backup.is_empty()))?;
+        if !sprite.option_backup.is_empty() {
+            surfaces.write(out, sprite.width, sprite.height, &sprite.option_backup, &sprite.source_name)?;
+        }
     }
     Ok(())
 }
@@ -130,6 +134,8 @@ pub(super) fn write_sprite_options(
 pub(super) fn read_sprite_options(
     reader: &mut impl Read,
     sprites: &mut [SavedSprite],
+    version: u32,
+    surfaces: &mut progress_codec::SurfaceReader<'_>,
 ) -> std::io::Result<()> {
     let count = read_u32_from(reader)? as usize;
     if count != sprites.len() {
@@ -146,7 +152,10 @@ pub(super) fn read_sprite_options(
             ));
         }
         sprite.option_type = read_u32_from(reader)?;
-        let original = read_bytes_capped(reader, CHECKPOINT_SPRITE_BYTES_CAP)?;
+        let original = if version >= 17 {
+            if read_u32_from(reader)? == 0 { Vec::new() }
+            else { surfaces.read(reader, sprite.width, sprite.height)?.as_ref().clone() }
+        } else { read_bytes_capped(reader, CHECKPOINT_SPRITE_BYTES_CAP)? };
         if !original.is_empty() && original.len() != sprite.rgba.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -161,6 +170,27 @@ pub(super) fn read_sprite_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_save_does_not_embed_full_blank_canvases_and_memory_banks() {
+        let mut vm = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
+        vm.user_mem[DEFAULT_MEM_SIZE - 1] = -42;
+        vm.vars[60000] = 19;
+        let mut sprites = SpriteSystem::new();
+        let handle = sprites.create_rgba_sprite(1280, 720,
+            [20, 40, 60, 255].repeat(1280 * 720), PalVec3::default(), 0, "canvas").unwrap();
+        vm.game_sprites.insert(0, handle);
+        let snapshot = RuntimeSaveSnapshot {
+            sprites: vm.capture_sprite_records(&sprites),
+            ..vm.capture_save_snapshot()
+        };
+        let bytes = encode_runtime_save_snapshot(&snapshot).unwrap();
+        assert!(bytes.len() < 128 * 1024, "ordinary progress is {} bytes", bytes.len());
+        let restored = decode_runtime_save_snapshot(&mut bytes.as_slice()).unwrap();
+        assert_eq!(restored.user_mem, snapshot.user_mem);
+        assert_eq!(restored.vars, snapshot.vars);
+        assert_eq!(restored.sprites[0].rgba, snapshot.sprites[0].rgba);
+    }
 
     #[test]
     fn filter_all_only_touches_native_slots_and_invalid_mode_restores() {

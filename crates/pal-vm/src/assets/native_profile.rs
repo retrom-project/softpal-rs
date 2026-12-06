@@ -154,13 +154,13 @@ pub(crate) fn has_registered_dispatch_exports(root: &Path) -> bool {
     })
 }
 
-fn word(bytes: &[u8], offset: usize) -> Option<u16> {
+pub(super) fn word(bytes: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
         bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?,
     ))
 }
 
-fn dword(bytes: &[u8], offset: usize) -> Option<u32> {
+pub(super) fn dword(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
         bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
     ))
@@ -218,9 +218,114 @@ fn has_export(bytes: &[u8], requested: &[u8]) -> bool {
     export_match(bytes, requested).unwrap_or(false)
 }
 
+// Resolve code through the PE export directory; an embedded string or byte
+// sequence elsewhere in the file cannot select an ABI.
+fn export_prefix<'a>(bytes: &'a [u8], name: &[u8], length: usize) -> Option<&'a [u8]> {
+    if !has_export(bytes, name) { return None; }
+    let pe = dword(bytes, 0x3c)? as usize;
+    let optional = pe.checked_add(24)?;
+    let sections = word(bytes, pe.checked_add(6)?)? as usize;
+    let section_start = optional.checked_add(word(bytes, pe.checked_add(20)?)? as usize)?;
+    let to_file = |rva: u32| -> Option<usize> {
+        for index in 0..sections {
+            let section = section_start.checked_add(index.checked_mul(40)?)?;
+            let start = dword(bytes, section.checked_add(12)?)?;
+            let raw_size = dword(bytes, section.checked_add(16)?)?;
+            if let Some(delta) = rva.checked_sub(start) {
+                if delta < raw_size { return Some(dword(bytes, section.checked_add(20)?)?.checked_add(delta)? as usize); }
+            }
+        }
+        None
+    };
+    let directory = to_file(dword(bytes, optional.checked_add(96)?)?)?;
+    let count = dword(bytes, directory.checked_add(24)?)? as usize;
+    let names = to_file(dword(bytes, directory.checked_add(32)?)?)?;
+    let ordinals = to_file(dword(bytes, directory.checked_add(36)?)?)?;
+    let functions = to_file(dword(bytes, directory.checked_add(28)?)?)?;
+    let function_count = dword(bytes, directory.checked_add(20)?)? as usize;
+    for index in 0..count {
+        let text = to_file(dword(bytes, names.checked_add(index.checked_mul(4)?)?)?)?;
+        if bytes.get(text..text.checked_add(name.len())?) != Some(name) || bytes.get(text.checked_add(name.len())?) != Some(&0) {continue;}
+        let ordinal = word(bytes, ordinals.checked_add(index.checked_mul(2)?)?)? as usize;
+        if ordinal >= function_count { return None; }
+        let code = to_file(dword(bytes, functions.checked_add(ordinal.checked_mul(4)?)?)?)?;
+        return bytes.get(code..code.checked_add(length)?);
+    }
+    None
+}
+
+/// The older video state has no argument-2 flags word. The newer entry point
+/// reads `mov dx,[ebp+0xc]` before initializing the same video-state header.
+fn video_play_argument_count(bytes: &[u8]) -> Option<usize> {
+    let code = export_prefix(bytes, b"PalVideoPlay", 34)?;
+    if code[..4] != [0x55,0x8b,0xec,0xa1] {return None;}
+    if code[8..12] == [0x66,0x8b,0x55,0x0c] && code[12..16] == [0x53,0x33,0xc9,0x56] {
+        return Some(2);
+    }
+    if code[8..12] == [0x53,0x33,0xc9,0x56] && code[12..18] == [0x8d,0xb0,0x18,0x29,0,0] {
+        let lanes = [code[20],code[23],code[26],code[29]];
+        if code[18..20] == [0x89,0x4e] && code[21..23] == [0x89,0x4e] &&
+           code[24..26] == [0x89,0x4e] && code[27..29] == [0x89,0x4e] &&
+           lanes.windows(2).all(|pair| pair[0].checked_add(4) == Some(pair[1])) &&
+           code[30..34] == [0x57,0x8b,0x7d,0x08] {return Some(1);}
+    }
+    None
+}
+
+pub(crate) fn movie_play_argument_count(root: &Path) -> usize {
+    let mut selected = None;
+    for name in PAL_PATHS {
+        let path = root.join(name);
+        let Ok(size) = vfs::file_len(&path) else {continue;};
+        if size > 16 * 1024 * 1024 {continue;}
+        let Ok(bytes) = vfs::read_all(&path) else {continue;};
+        if let Some(count) = video_play_argument_count(&bytes) {
+            if selected.is_some_and(|previous| previous != count) {return 2;}
+            selected = Some(count);
+        }
+    }
+    selected.unwrap_or(2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn video_export_image(prefix: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x800];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        bytes[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        bytes[0x94..0x96].copy_from_slice(&0xe0u16.to_le_bytes());
+        bytes[0x98..0x9a].copy_from_slice(&0x10bu16.to_le_bytes());
+        for (offset, value) in [(0xf8,0x1000u32),(0x184,0x1000),(0x188,0x600),(0x18c,0x200),
+            (0x214,1),(0x218,1),(0x21c,0x1040),(0x220,0x1060),(0x224,0x1050),(0x240,0x1100),(0x260,0x1080)] {
+            bytes[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[0x280..0x28d].copy_from_slice(b"PalVideoPlay\0");
+        bytes[0x300..0x300+prefix.len()].copy_from_slice(prefix);
+        bytes
+    }
+
+    #[test]
+    fn video_arity_follows_the_exported_state_layout_with_relocated_globals() {
+        // Synthetic instructions, with anonymous relocation and state lanes.
+        let mut prefix = vec![0x55,0x8b,0xec,0xa1,0x78,0x56,0x34,0x12,0x53,0x33,0xc9,0x56,
+            0x8d,0xb0,0x18,0x29,0,0,0x89,0x4e,0x10,0x89,0x4e,0x14,0x89,0x4e,0x18,0x89,0x4e,0x1c,0x57,0x8b,0x7d,0x08];
+        let old = video_export_image(&prefix);
+        assert_eq!(video_play_argument_count(&old), Some(1));
+        prefix[4..8].copy_from_slice(&0x76543210u32.to_le_bytes());
+        assert_eq!(video_play_argument_count(&video_export_image(&prefix)), Some(1));
+        prefix.splice(8..8,[0x66,0x8b,0x55,0x0c]);
+        assert_eq!(video_play_argument_count(&video_export_image(&prefix)), Some(2));
+        let mut malformed = old.clone();
+        malformed[0x224..0x228].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(video_play_argument_count(&malformed), None);
+        let mut unexported = old;
+        unexported[0x280] = b'X';
+        assert_eq!(video_play_argument_count(&unexported), None);
+    }
 
     #[test]
     fn only_names_reached_through_the_pe_export_directory_match() {

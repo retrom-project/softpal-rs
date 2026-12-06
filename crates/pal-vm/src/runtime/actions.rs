@@ -388,13 +388,18 @@ impl ScriptRuntime {
 
     fn action_targets(&self, slot: i32) -> Vec<SpriteHandle> {
         if slot == 255 || slot == -255 {
-            return [self.text_state.sprite, self.text_state.name_sprite]
+            return [self.text_state.sprite, self.text_state.name_sprite,
+                self.text_state.base_sprite, self.text_state.wait_sprite]
                 .into_iter()
                 .flatten()
                 .collect();
         }
-        if let Some(handle) = self.packed_button_sprite_handle(slot) {
-            return vec![handle];
+        let tag = (slot as u32) & 0x0F00_0000;
+        if tag == 0x0100_0000 {
+            return self.adv_window_layer(slot as u16).into_iter().collect();
+        }
+        if tag == 0x0200_0000 {
+            return self.packed_button_sprite_handle(slot).into_iter().collect();
         }
         decode_pal_sprite_slot(slot)
             .and_then(|(slot, _)| self.game_sprites.get(&slot).copied())
@@ -774,6 +779,51 @@ mod tests {
         sprites.set_native_projection(handle, Some((1.0, 1.0)));
         vm.game_sprites.insert(0, handle);
         (vm, sprites, handle)
+    }
+
+    #[test]
+    fn reserved_window_actions_do_not_fall_through_to_scene_slots() {
+        let (mut vm, mut sprites, background) = fixture();
+        call(&mut vm, &mut sprites, 8, &[0, 0x0100_0000, -255, 200]);
+        call(&mut vm, &mut sprites, 0, &[0, 200]);
+        vm.advance_actions(&mut sprites);
+        vm.set_pal_time(100);
+        vm.advance_actions(&mut sprites);
+        assert_eq!(sprites.get(background).unwrap().info().color.alpha(), 255);
+        assert!(vm.action_targets(0x0200_0000).is_empty());
+    }
+
+    #[test]
+    fn window_base_fade_is_independent_and_rebinds_after_save_restore() {
+        let (mut vm, mut sprites, background) = fixture();
+        let make_layer = |sprites: &mut SpriteSystem, name| sprites.create_rgba_sprite(
+            1, 1, vec![255; 4], PalVec3::default(), 100, name).unwrap();
+        let base = make_layer(&mut sprites, "window base");
+        let body = make_layer(&mut sprites, "window body");
+        vm.text_state.base_sprite = Some(base);
+        vm.text_state.sprite = Some(body);
+        call(&mut vm, &mut sprites, 8, &[0, 0x0100_0000, -255, 200]);
+        call(&mut vm, &mut sprites, 0, &[0, 200]);
+        vm.advance_actions(&mut sprites);
+        vm.set_pal_time(100);
+        vm.advance_actions(&mut sprites);
+        assert_eq!(sprites.get(base).unwrap().info().color.alpha(), 128);
+        assert_eq!(sprites.get(body).unwrap().info().color.alpha(), 255);
+        assert_eq!(sprites.get(background).unwrap().info().color.alpha(), 255);
+
+        let saved = vm.capture_resumable_scene(Some(&sprites));
+        let bytes = encode_runtime_save_snapshot(&saved).unwrap();
+        let saved = decode_runtime_save_snapshot(&mut bytes.as_slice()).unwrap();
+        vm.restore_save_snapshot(saved.clone());
+        vm.restore_checkpoint_scene(&saved, &mut sprites);
+        let base = make_layer(&mut sprites, "rebuilt window base");
+        vm.text_state.base_sprite = Some(base);
+        vm.advance_actions(&mut sprites);
+        assert_eq!(sprites.get(base).unwrap().info().color.alpha(), 128);
+        vm.set_pal_time(200);
+        vm.advance_actions(&mut sprites);
+        assert_eq!(sprites.get(base).unwrap().info().color.alpha(), 0);
+        assert_eq!(sprites.get(vm.game_sprites[&0]).unwrap().info().color.alpha(), 255);
     }
 
     #[test]

@@ -71,17 +71,19 @@ impl ScriptRuntime {
         nls: Nls,
         sprites: Option<&SpriteSystem>,
     ) -> ExtCallOutcome {
-        let args = self.pop_ext_args(2);
-        if args.len() != 2 {
+        let count = assets.window_title_argument_count;
+        let args = self.pop_ext_args(count);
+        if args.len() != count {
             return ExtCallOutcome::Block;
         }
-        // Game.exe 0x411360 changes the host title only in native debug mode.
-        // Its savepoint side effect also executes in ordinary release builds.
+        // The two-operand wrapper also captures a native savepoint. The
+        // earlier one-title wrapper has only the debug title side effect;
+        // the portable adapter still maintains its resumable checkpoint.
         if debug_vm_enabled() {
             log::debug!(
                 "[trace-system] set_window_text text={} mode={}",
                 args[0],
-                args[1]
+                args.get(1).copied().unwrap_or(0)
             );
         }
         if !self.save_state.locked && self.dispatch_skip_state() & 0x10 == 0 {

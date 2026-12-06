@@ -6,6 +6,7 @@ use std::sync::Arc;
 mod channel_copy;
 mod filters;
 mod target_render;
+mod named_animation;
 
 use crate::msprite::MSpriteHandle;
 use crate::scene::{
@@ -42,6 +43,7 @@ pub struct SpriteSystem {
     global_fx: Option<(i32, SpriteFxEffect)>,
     global_fx_render_attached: bool,
     motion_entries: BTreeMap<SpriteHandle, SpriteMotionEntry>,
+    named_animations: BTreeMap<SpriteHandle, named_animation::NamedAnimation>,
     option_backups: BTreeMap<SpriteHandle, SpriteSurface>,
     registered_profile: bool,
     native_draw_state: crate::scene::blend::NativeDrawState,
@@ -66,6 +68,7 @@ impl SpriteSystem {
             global_fx: None,
             global_fx_render_attached: false,
             motion_entries: BTreeMap::new(),
+            named_animations: BTreeMap::new(),
             option_backups: BTreeMap::new(),
             registered_profile: false,
             native_draw_state: crate::scene::blend::NativeDrawState::default(),
@@ -278,6 +281,7 @@ impl SpriteSystem {
             self.fx_effects.remove(&effect);
         }
         self.motion_entries.remove(&handle);
+        self.named_animations.remove(&handle);
         self.option_backups.remove(&handle);
         if let Some(render_node) = sprite.render_node {
             self.render_nodes.remove(&render_node);
@@ -430,6 +434,7 @@ impl SpriteSystem {
     /// commits layered position/scale/color deltas into the wrapped PalSprite;
     /// the Rust port keeps only the currently implemented named-ANI lanes here.
     pub fn advance_motion_entries(&mut self, delta_ms: u32) {
+        self.advance_named_animations(delta_ms);
         let handles = self.motion_entries.keys().copied().collect::<Vec<_>>();
         for handle in handles {
             let Some(mut entry) = self.motion_entries.remove(&handle) else {
@@ -1503,13 +1508,14 @@ impl SpriteSystem {
     }
 
     pub fn motion_entry_count(&self) -> usize {
-        self.motion_entries.len()
+        self.motion_entries.len() + self.named_animations.len()
     }
 
     /// Stop the named-ANI motion without committing or resetting its current
     /// properties. The Game wrapper owns its separate animation bookkeeping.
     pub fn stop_motion(&mut self, handle: SpriteHandle) -> bool {
-        self.motion_entries.remove(&handle).is_some()
+        let named = self.named_animations.remove(&handle).is_some();
+        self.motion_entries.remove(&handle).is_some() || named
     }
 
     pub fn is_empty(&self) -> bool {

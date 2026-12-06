@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::runtime::RuntimeStatus;
 
 pub mod blend;
+mod sampling;
 
 #[derive(Clone, Debug)]
 pub struct FrameScene {
@@ -562,16 +563,9 @@ fn visit_transformed_sprite_samples(
             if let Some(fx) = sprite.raster_fx {
                 uv = fx.sample_uv(uv);
             }
-            let sx = (uv[0] * texture.width as f32)
-                .floor()
-                .clamp(0.0, texture.width.saturating_sub(1) as f32) as usize;
-            let sy = (uv[1] * texture.height as f32)
-                .floor()
-                .clamp(0.0, texture.height.saturating_sub(1) as f32) as usize;
-            let index = (sy * texture.width as usize + sx) * 4;
-            let src = std::array::from_fn(|i| {
-                texture.pixels[index + i] as f32 * color[i].clamp(0.0, 1.0)
-            });
+            let sample = sampling::sample(texture, sprite,
+                [uv[0] * texture.width as f32, uv[1] * texture.height as f32]);
+            let src = std::array::from_fn(|i| sample[i] * color[i].clamp(0.0, 1.0));
             write(x, y, src);
         }
     }
@@ -600,21 +594,10 @@ fn visit_axis_aligned_sprite_samples(
     let sh = source_rect[3].saturating_sub(source_rect[1]).max(1) as f32;
     for y in y0..y1 {
         let v = ((y as f32 + 0.5 - dst.y) / dst.h).clamp(0.0, 1.0);
-        let sy = (sy0 + v * sh)
-            .floor()
-            .clamp(0.0, texture.height.saturating_sub(1) as f32) as u32;
         for x in x0..x1 {
             let u = ((x as f32 + 0.5 - dst.x) / dst.w).clamp(0.0, 1.0);
-            let sx = (sx0 + u * sw)
-                .floor()
-                .clamp(0.0, texture.width.saturating_sub(1) as f32) as u32;
-            let src_idx = (sy as usize * texture.width as usize + sx as usize) * 4;
-            let src = [
-                texture.pixels[src_idx] as f32 * color[0].clamp(0.0, 1.0),
-                texture.pixels[src_idx + 1] as f32 * color[1].clamp(0.0, 1.0),
-                texture.pixels[src_idx + 2] as f32 * color[2].clamp(0.0, 1.0),
-                texture.pixels[src_idx + 3] as f32 * color[3].clamp(0.0, 1.0),
-            ];
+            let sample = sampling::sample(texture, sprite, [sx0 + u * sw, sy0 + v * sh]);
+            let src = std::array::from_fn(|i| sample[i] * color[i].clamp(0.0, 1.0));
             write(x as u32, y as u32, src);
         }
     }
@@ -690,4 +673,82 @@ fn blend_pixel_mode(
     } else {
         255
     };
+}
+
+#[cfg(test)]
+mod minification_tests {
+    use super::*;
+
+    fn scene(pixels: Vec<u8>, width: u32, height: u32, target: [u32; 2]) -> FrameScene {
+        let texture = SceneTexture::rgba8(SceneTextureId(1), 1, width, height, pixels);
+        let draw = SpriteDraw::full_frame(&texture, target[0], target[1]);
+        let mut scene = FrameScene::boot().with_logical_size(target[0], target[1]);
+        scene.clear_color = [0.0, 0.0, 1.0, 1.0];
+        scene.textures.push(texture);
+        scene.commands.push(DrawCommand::Sprite(draw));
+        scene
+    }
+
+    #[test]
+    fn minified_scene_preserves_alpha_coverage_without_hidden_rgb() {
+        let mut pixels = vec![255, 0, 0, 255];
+        pixels.extend([0, 255, 0, 0].repeat(3));
+        let mut scene = scene(pixels, 2, 2, [1, 1]);
+        assert_eq!(rasterize_scene_rgba(&scene), [64, 0, 191, 255]);
+        let DrawCommand::Sprite(sprite) = &mut scene.commands[0] else { panic!("sprite"); };
+        sprite.rotation[2] = 128.0;
+        assert_eq!(rasterize_scene_rgba(&scene), [64, 0, 191, 255]);
+    }
+
+    #[test]
+    fn minified_atlas_cell_clamps_its_filter_footprint() {
+        let row = [0, 255, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255];
+        let mut scene = scene(row.repeat(2), 4, 2, [2, 1]);
+        let DrawCommand::Sprite(sprite) = &mut scene.commands[0] else { panic!("sprite"); };
+        sprite.dst = RectF::new(0.4, 0.0, 1.5, 1.0);
+        sprite.src = RectF::new(0.25, 0.0, 0.5, 1.0);
+        sprite.source_rect = [1, 0, 3, 2];
+        assert_eq!(rasterize_scene_rgba(&scene), [255, 0, 0, 255].repeat(2));
+    }
+
+    #[test]
+    fn seventy_five_percent_scale_filters_each_axis() {
+        let pixels = (0..16).flat_map(|i| [i % 4 * 80, i / 4 * 80, 0, 255]).collect();
+        let expected: Vec<u8> = [13, 120, 227].into_iter()
+            .flat_map(|g| [13, 120, 227].into_iter().flat_map(move |r| [r, g, 0, 255])).collect();
+        assert_eq!(rasterize_scene_rgba(&scene(pixels, 4, 4, [3, 3])), expected);
+    }
+
+    #[test]
+    fn minified_crossfade_keeps_both_weighted_silhouettes() {
+        let mut red = vec![255, 0, 0, 255]; red.extend([0, 255, 255, 0].repeat(3));
+        let mut green = vec![0, 255, 0, 255]; green.extend([255, 0, 255, 0].repeat(3));
+        let red = SceneTexture::rgba8(SceneTextureId(1), 1, 2, 2, red);
+        let green = SceneTexture::rgba8(SceneTextureId(2), 1, 2, 2, green);
+        let mut first = SpriteDraw::full_frame(&red, 1, 1); first.color[3] = 0.5;
+        let mut second = SpriteDraw::full_frame(&green, 1, 1); second.color[3] = 0.5;
+        let (draw, texture) = combine_sprite_transition(SceneTextureId(3), 1, 1, 1,
+            [(first, &red), (second, &green)]).unwrap();
+        let mut scene = FrameScene::boot().with_logical_size(1, 1);
+        scene.clear_color = [0.0, 0.0, 1.0, 1.0];
+        scene.textures.push(texture); scene.commands.push(DrawCommand::Sprite(draw));
+        assert_eq!(rasterize_scene_rgba(&scene), [32, 32, 191, 255]);
+    }
+
+    #[test]
+    fn filter_bounds_remain_safe_for_extreme_source_coordinates() {
+        let texture = SceneTexture::rgba8(SceneTextureId(1), 1, 2, 2,
+            [255, 0, 0, 255].repeat(4));
+        let mut sprite = SpriteDraw::full_frame(&texture, 1, 1);
+        sprite.source_rect = [i32::MIN, 0, i32::MIN, 2];
+        assert_eq!(sampling::sample(&texture, &sprite, [1e30, -1e30]), [255.0, 0.0, 0.0, 255.0]);
+    }
+
+    #[test]
+    fn original_size_and_ordinary_upscale_keep_nearest_pixels() {
+        let strip = [255, 0, 0, 255, 0, 255, 0, 255];
+        assert_eq!(rasterize_scene_rgba(&scene(strip.to_vec(), 2, 1, [2, 1])), strip);
+        assert_eq!(rasterize_scene_rgba(&scene(strip.to_vec(), 2, 1, [4, 1])),
+            [255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255]);
+    }
 }

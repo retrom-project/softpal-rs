@@ -70,3 +70,15 @@ platform/wasm/pkg/*
 !reverse/evidence/**/*.c
 !reverse/evidence/**/*.rs
 reverse/**/__pycache__/
+
+# Retrom browser build outputs
+/build/
+/dist/
+/platform/retrom/node_modules/
+/scripts/retrom/__pycache__/
+
+# Reviewed Retrom native ABI supplements and their generator.
+!reverse/abi/
+!reverse/abi/*.json
+!reverse/abi/*.py
+!reverse/abi/*.h

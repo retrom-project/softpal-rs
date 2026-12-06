@@ -497,6 +497,7 @@ impl ScriptRuntime {
                 rect: sprite.rect,
                 color: sprite.color,
                 name: self.native_save_resource(&button.sprite, assets, nls)?,
+                source_name: sprite.source_name.clone(),
                 rgba: sprite.rgba.as_ref().clone(),
             });
         }
@@ -665,6 +666,7 @@ impl ScriptRuntime {
             height,
             native_projection: None,
             center_scale: false,
+            source_name: name,
             rgba: Arc::new(rgba),
             option_type: 0,
             option_backup: Vec::new(),
