@@ -46,7 +46,10 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_TYPE" = tag ]]; then
-            git fetch origin '+refs/heads/retrom/g5ea58b0a02bd:refs/remotes/origin/retrom/g5ea58b0a02bd'
+            # checkout may replace an annotated local tag with its peeled commit.
+            # Restore the remote tag object before enforcing immutable release identity.
+            git fetch origin '+refs/heads/retrom/g5ea58b0a02bd:refs/remotes/origin/retrom/g5ea58b0a02bd' \
+              "+refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
             python3 scripts/retrom/release.py "$RUNNER_TEMP/release" "$GITHUB_REF_NAME"
           else
             python3 scripts/retrom/release.py "$RUNNER_TEMP/release" retrom-core-g5ea58b0a02bd-r1-rc.1 --check
