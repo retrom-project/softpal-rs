@@ -1,6 +1,8 @@
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont, VariableFont};
 use pal_asset::Nls;
 mod bitmap;
+#[cfg(test)]
+mod fallback_tests;
 mod native;
 mod raster;
 
@@ -494,6 +496,14 @@ pub struct PalFontFallback {
 }
 
 impl PalFontFallback {
+    fn regular_ttf(bytes: &'static [u8]) -> Result<FontRef<'static>, ab_glyph::InvalidFont> {
+        let mut font = FontRef::try_from_slice(bytes)?;
+        // PAL's normal TrueType face uses regular weight, independently of a
+        // variable font's default instance. Static faces have no weight axis.
+        font.set_variation(b"wght", 400.0);
+        Ok(font)
+    }
+
     /// Construct using the embedded default.ttf.  Panics only if the embedded file
     /// is corrupt (which would be a build-time error, not a runtime condition).
     pub fn default_ttf() -> Self {
@@ -502,11 +512,11 @@ impl PalFontFallback {
                 continue;
             };
             let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-            if let Ok(font) = FontRef::try_from_slice(leaked) {
+            if let Ok(font) = Self::regular_ttf(leaked) {
                 return Self { font, secondary: None };
             }
         }
-        let font = FontRef::try_from_slice(DEFAULT_TTF_BYTES)
+        let font = Self::regular_ttf(DEFAULT_TTF_BYTES)
             .expect("default.ttf embedded in pal-vm is not a valid TrueType font");
         Self { font, secondary: None }
     }
@@ -517,7 +527,7 @@ impl PalFontFallback {
     /// the `FontRef` borrow can be `'static`, matching `default_ttf`.
     pub fn from_ttf_bytes(bytes: Vec<u8>) -> Option<Self> {
         let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-        FontRef::try_from_slice(leaked)
+        Self::regular_ttf(leaked)
             .ok()
             .map(|font| Self { font, secondary: None })
     }

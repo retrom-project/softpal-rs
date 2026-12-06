@@ -175,6 +175,10 @@ mount. Language fields select authored multilingual data and do not supply
 translation resources by themselves.
 
 An explicit patch face is primary, with per-glyph fallback to the core CJK face.
+TrueType face construction selects regular weight 400 when a `wght` variation
+axis exists, including default, external and secondary fallback faces. Static
+faces keep their original metrics and outlines. This leaves font bytes, native
+text colors, coverage/outline kernels and portable save format 17 unchanged.
 When that face is active, legacy bitmap glyphs cannot substitute untranslated
 or remapped code-page glyphs. Static normalization may convert documented text
 records without executing native patch loaders. Runtime-only binary hooks are
