@@ -1,6 +1,8 @@
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont, VariableFont};
 use pal_asset::Nls;
 mod bitmap;
+#[cfg(test)]
+mod fallback_tests;
 mod native;
 mod raster;
 
@@ -285,7 +287,8 @@ impl PalFontSystem {
     /// fallback is kept.
     pub fn load_external_font(&mut self, bytes: Vec<u8>) -> bool {
         match PalFontFallback::from_ttf_bytes(bytes) {
-            Some(fallback) => {
+            Some(mut fallback) => {
+                fallback.secondary = Some(self.fallback.secondary.as_ref().unwrap_or(&self.fallback.font).clone());
                 self.fallback = fallback;
                 true
             }
@@ -489,9 +492,18 @@ impl PalFontSystem {
 #[derive(Clone, Debug)]
 pub struct PalFontFallback {
     font: FontRef<'static>,
+    secondary: Option<FontRef<'static>>,
 }
 
 impl PalFontFallback {
+    fn regular_ttf(bytes: &'static [u8]) -> Result<FontRef<'static>, ab_glyph::InvalidFont> {
+        let mut font = FontRef::try_from_slice(bytes)?;
+        // PAL's normal TrueType face uses regular weight, independently of a
+        // variable font's default instance. Static faces have no weight axis.
+        font.set_variation(b"wght", 400.0);
+        Ok(font)
+    }
+
     /// Construct using the embedded default.ttf.  Panics only if the embedded file
     /// is corrupt (which would be a build-time error, not a runtime condition).
     pub fn default_ttf() -> Self {
@@ -500,13 +512,13 @@ impl PalFontFallback {
                 continue;
             };
             let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-            if let Ok(font) = FontRef::try_from_slice(leaked) {
-                return Self { font };
+            if let Ok(font) = Self::regular_ttf(leaked) {
+                return Self { font, secondary: None };
             }
         }
-        let font = FontRef::try_from_slice(DEFAULT_TTF_BYTES)
+        let font = Self::regular_ttf(DEFAULT_TTF_BYTES)
             .expect("default.ttf embedded in pal-vm is not a valid TrueType font");
-        Self { font }
+        Self { font, secondary: None }
     }
 
     /// Build a fallback from caller-supplied TrueType bytes.
@@ -515,19 +527,23 @@ impl PalFontFallback {
     /// the `FontRef` borrow can be `'static`, matching `default_ttf`.
     pub fn from_ttf_bytes(bytes: Vec<u8>) -> Option<Self> {
         let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-        FontRef::try_from_slice(leaked)
+        Self::regular_ttf(leaked)
             .ok()
-            .map(|font| Self { font })
+            .map(|font| Self { font, secondary: None })
+    }
+
+    fn font_for(&self, ch: char) -> &FontRef<'static> {
+        if self.font.glyph_id(ch).0 != 0 { return &self.font; }
+        self.secondary.as_ref().filter(|font| font.glyph_id(ch).0 != 0).unwrap_or(&self.font)
     }
 
     /// Measure the pixel width of a single text line at the given pixel height.
     /// Returns `(width_px, height_px)`.
     pub fn measure_line(&self, text: &str, px_height: f32) -> (u32, u32) {
         let scale = PxScale::from(px_height);
-        let scaled = self.font.as_scaled(scale);
         let width: f32 = text
             .chars()
-            .map(|c| scaled.h_advance(self.font.glyph_id(c)))
+            .map(|c| { let font = self.font_for(c); font.as_scaled(scale).h_advance(font.glyph_id(c)) })
             .sum();
         (width.ceil() as u32, px_height.ceil() as u32)
     }
@@ -545,23 +561,22 @@ impl PalFontFallback {
         color_bgra: [u8; 4],
     ) -> (u32, u32, Vec<u8>) {
         let scale = PxScale::from(px_height);
-        let scaled = self.font.as_scaled(scale);
-
         let (width, height) = self.measure_line(text, px_height);
         let w = width.max(1) as usize;
         let h = height.max(1) as usize;
         let mut pixels = vec![0u8; w * h * 4];
 
         let mut cursor_x = 0.0f32;
-        let baseline_y = scaled.ascent();
-
         for ch in text.chars() {
-            let glyph_id = self.font.glyph_id(ch);
+            let font = self.font_for(ch);
+            let scaled = font.as_scaled(scale);
+            let baseline_y = scaled.ascent();
+            let glyph_id = font.glyph_id(ch);
             let glyph =
                 glyph_id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
             cursor_x += scaled.h_advance(glyph_id);
 
-            if let Some(outlined) = self.font.outline_glyph(glyph) {
+            if let Some(outlined) = font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 // Some fallback fonts place shorter glyphs a pixel or two
                 // above the bottom of the ideographic cell. PAL text uses a
@@ -603,6 +618,7 @@ fn glyph_baseline_shift(min_y: i32, max_y: i32, ascent: f32, cell_height: f32) -
 }
 
 const SYSTEM_CJK_FONT_CANDIDATES: &[&str] = &[
+    "/font.ttf",
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
     "/Library/Fonts/Arial Unicode.ttf",
     "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",

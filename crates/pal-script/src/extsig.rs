@@ -685,6 +685,24 @@ static SIG_TEXT_SET_COLOR: ExtSig = sig!(2, 28, "text_set_color", pop=4,
 /// Engine: Blocked — loads resource and sets sprite position.
 ///
 /// Decompiler: Blocked — renders as sp_set(slot, name, x, y).
+static SIG_SP_CREATE_CANVAS: ExtSig = sig!(3, 32, "sp_create", pop=6,
+    params=["slot":0=SpriteSlot, "name":1=FileDatString, "x":2=CoordinateX,
+        "y":3=CoordinateY, "width":4=Integer, "height":5=Integer],
+    return=Integer, effects=[CreatesSprite],
+    purpose="Create a color canvas or named image at the supplied position.",
+    status=Verified, decompiler=Verified,
+    evidence=[Disassembly:"MAJOKOI.exe SHA256 0d751d84fb091159852abed3d86e90223c1f75d58bbc1ba3865940743ab92831: 0x416980 pops six words; 0x42ED30 creates #hex canvases or loads images"],
+    game="0x00416980");
+static SIG_SP_COPY_RGB: ExtSig = sig!(3, 38, "sp_bitblt", pop=9,
+    params=["destination":0=SpriteSlot, "x":1=CoordinateX, "y":2=CoordinateY,
+        "width":3=Integer, "height":4=Integer, "source":5=SpriteSlot,
+        "source_x":6=CoordinateX, "source_y":7=CoordinateY, "lane":8=Integer],
+    return=Integer, effects=[MutatesSprite],
+    purpose="Copy unblended RGBA pixels without changing the destination geometry.",
+    status=Verified, decompiler=Verified,
+    evidence=[Disassembly:"Same executable 0x417030 pops nine words and calls 0x414160 -> PAL.dll PalCopySpriteToSpriteRGB; native ABI is declared in reverse/abi/pal32.json"],
+    game="0x00417030", pal="PalCopySpriteToSpriteRGB" => "0x100104F0");
+
 static SIG_SP_SET: ExtSig = sig!(3, 2, "sp_set", pop=4,
     params=["slot":1=SpriteSlot, "name":0=ResourceStringFromFileDat, "x":2=CoordinateX, "y":3=CoordinateY],
     return=Void, effects=[CreatesSprite, MutatesSprite], purpose="Load/set a sprite slot from a File.dat resource name.",
@@ -4996,6 +5014,8 @@ pub fn lookup_sig(category: u16, index: u16) -> Option<&'static ExtSig> {
         (3, 29) => Some(&SIG_SP_GET_WIDTH),
         (3, 30) => Some(&SIG_SP_GET_HEIGHT),
         (3, 31) => Some(&SIG_SP_SET_ANIM2),
+        (3, 32) => Some(&SIG_SP_CREATE_CANVAS),
+        (3, 38) => Some(&SIG_SP_COPY_RGB),
         (3, 34) => Some(&SIG_SP_SET_ANIM_PARAM),
         (3, 35) => Some(&SIG_SP_GET_ANIM_PARAM),
         (3, 36) => Some(&SIG_SP_GET_SCALE),
@@ -5267,6 +5287,8 @@ static ALL_SIGNATURES: &[&ExtSig] = &[
     &SIG_TIPS_FLAG,
     &SIG_TIPS_INIT,
     &SIG_TIPS_PAUSE,
+    &SIG_SP_CREATE_CANVAS,
+    &SIG_SP_COPY_RGB,
     &SIG_SP_SET,
     &SIG_SP_SET_EX,
     &SIG_SP_SET_POS,
@@ -5549,6 +5571,8 @@ pub fn auto_signatures() -> &'static [ExtSig] {
 /// their semantics are known.
 pub fn observed_pop_count(category: u16, index: u16) -> Option<usize> {
     match (category, index) {
+        (3, 32) => Some(6),
+        (3, 38) => Some(9),
         (9, 54) => Some(1),
         (9, 34) => Some(0),
         (9, 33) => Some(0),

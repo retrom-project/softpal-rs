@@ -86,8 +86,8 @@ impl ScriptRuntime {
     pub(super) fn ext_movie_play(&mut self, assets: &CoreAssets, nls: Nls,
         resource_manager: Option<&mut ResourceManager>, sprites: Option<&mut SpriteSystem>,
         audio: Option<&mut AudioSystem>) -> ExtCallOutcome {
-        let args = self.pop_ext_args(2);
-        if args.len() != 2 { return ExtCallOutcome::Block; }
+        let args = self.pop_ext_args(assets.movie_play_argument_count);
+        if args.len() != assets.movie_play_argument_count { return ExtCallOutcome::Block; }
         let skip_mask = if assets.extended_softpal { 0x30 } else { 0x10 };
         if self.dispatch_skip_state() & skip_mask != 0 { return ExtCallOutcome::Continue; }
         let Some(mut name) = self.resolve_resource_string(args[0], assets, nls) else { return ExtCallOutcome::Continue; };
@@ -116,7 +116,7 @@ impl ScriptRuntime {
         };
         let (width, height) = self.logical_size();
         sprites.set_native_projection(sprite, Some((width as f32 / loaded.width as f32, height as f32 / loaded.height as f32)));
-        let flags = args[1] as u16;
+        let flags = args.get(1).copied().unwrap_or(0) as u16;
         self.full_movie = Some(FullMovieState { sprite, handle: loaded.handle, flags, fade_started_ms: None });
         if let Some(audio) = audio {
             let gain = self.video_gain(audio);

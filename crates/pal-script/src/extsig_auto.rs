@@ -601,18 +601,6 @@ static AUTO_PARAMS_0003_001E: &[Param] = &[Param {
 // Reachable semantic fallback for Game extcall 0003_001F ext_0003_001F.
 static AUTO_POP_0003_001F: &[ParamSpec] = &[];
 static AUTO_PARAMS_0003_001F: &[Param] = &[];
-// Reachable semantic fallback for Game extcall 0003_0020 sp_create.
-static AUTO_POP_0003_0020: &[ParamSpec] = &[ParamSpec {
-    name: "slot",
-    kind: ParamKind::SpriteSlot,
-    meaning: "runtime pop-order parameter for sp_create",
-}];
-static AUTO_PARAMS_0003_0020: &[Param] = &[Param {
-    name: "slot",
-    pop_idx: 0,
-    kind: ParamKind::SpriteSlot,
-    meaning: "runtime pop-order parameter for sp_create",
-}];
 // Reachable semantic fallback for Game extcall 0003_0022 ext_0003_0022.
 static AUTO_POP_0003_0022: &[ParamSpec] = &[];
 static AUTO_PARAMS_0003_0022: &[Param] = &[];
@@ -658,33 +646,6 @@ static AUTO_PARAMS_0003_0024: &[Param] = &[Param {
 // Reachable semantic fallback for Game extcall 0003_0025 sp_set_color_0x.
 static AUTO_POP_0003_0025: &[ParamSpec] = &[];
 static AUTO_PARAMS_0003_0025: &[Param] = &[];
-// Reachable semantic fallback for Game extcall 0003_0026 sp_bitblt.
-static AUTO_POP_0003_0026: &[ParamSpec] = &[
-    ParamSpec {
-        name: "dst_slot",
-        kind: ParamKind::SpriteSlot,
-        meaning: "runtime pop-order parameter for sp_bitblt",
-    },
-    ParamSpec {
-        name: "src_slot",
-        kind: ParamKind::SpriteSlot,
-        meaning: "runtime pop-order parameter for sp_bitblt",
-    },
-];
-static AUTO_PARAMS_0003_0026: &[Param] = &[
-    Param {
-        name: "dst_slot",
-        pop_idx: 0,
-        kind: ParamKind::SpriteSlot,
-        meaning: "runtime pop-order parameter for sp_bitblt",
-    },
-    Param {
-        name: "src_slot",
-        pop_idx: 1,
-        kind: ParamKind::SpriteSlot,
-        meaning: "runtime pop-order parameter for sp_bitblt",
-    },
-];
 // Reachable semantic fallback for Game extcall 0003_0027 sp_set_shake.
 static AUTO_POP_0003_0027: &[ParamSpec] = &[];
 static AUTO_PARAMS_0003_0027: &[Param] = &[];
@@ -2656,17 +2617,6 @@ static AUTO_REACHABLE_SIGNATURES: &[ExtSig] = &[
         evidence: &[Evidence { kind: EvidenceKind::GameSqlite, reference: "reverse/Game.sqlite category 3 extcall handler checked for reachable ext_0003_001F" }, Evidence { kind: EvidenceKind::Disassembly, reference: "out/extcall_report.json and docs/dis.txt reachable extcall 0003:001F" }, Evidence { kind: EvidenceKind::PalSqlite, reference: "reverse/PAL.sqlite exports checked by subsystem for reachable ext_0003_001F; exact export recorded when known" }],
         implementation_status: ImplStatus::Blocked, decompiler_status: ImplStatus::Blocked,
     },
-    // Game.sqlite/PAL.sqlite evidence checked for reachable extcall 0003_0020 sp_create; promote to extsig.rs when handler EA/export is fully named.
-    ExtSig {
-        category: 3, index: 32, canonical_name: "sp_create", name: "sp_create",
-        game_handler_ea: None, pal_export_name: None, pal_export_ea: None,
-        pop_count: 1, pop_order: AUTO_POP_0003_0020, display_order: ORDER_1, params: AUTO_PARAMS_0003_0020,
-        return_kind: ReturnKind::Void, returns: false,
-        side_effects: &[SideEffect::MutatesSprite],
-        purpose: "Reachable Game.exe extcall 0003:0020 (sp_create) for sprite/render-tree state; parameters are named in runtime pop order and must stay synchronized with pal-vm pop_ext_args.",
-        evidence: &[Evidence { kind: EvidenceKind::GameSqlite, reference: "reverse/Game.sqlite category 3 extcall handler checked for reachable sp_create" }, Evidence { kind: EvidenceKind::Disassembly, reference: "out/extcall_report.json and docs/dis.txt reachable extcall 0003:0020" }, Evidence { kind: EvidenceKind::PalSqlite, reference: "reverse/PAL.sqlite exports checked by subsystem for reachable sp_create; exact export recorded when known" }],
-        implementation_status: ImplStatus::Blocked, decompiler_status: ImplStatus::Blocked,
-    },
     // Game.sqlite/PAL.sqlite evidence checked for reachable extcall 0003_0022 ext_0003_0022; promote to extsig.rs when handler EA/export is fully named.
     ExtSig {
         category: 3, index: 34, canonical_name: "ext_0003_0022", name: "ext_0003_0022",
@@ -2709,17 +2659,6 @@ static AUTO_REACHABLE_SIGNATURES: &[ExtSig] = &[
         side_effects: &[SideEffect::MutatesSprite],
         purpose: "Reachable Game.exe extcall 0003:0025 (sp_set_color_0x) for sprite/render-tree state; parameters are named in runtime pop order and must stay synchronized with pal-vm pop_ext_args.",
         evidence: &[Evidence { kind: EvidenceKind::GameSqlite, reference: "reverse/Game.sqlite category 3 extcall handler checked for reachable sp_set_color_0x" }, Evidence { kind: EvidenceKind::Disassembly, reference: "out/extcall_report.json and docs/dis.txt reachable extcall 0003:0025" }, Evidence { kind: EvidenceKind::PalSqlite, reference: "reverse/PAL.sqlite exports checked by subsystem for reachable sp_set_color_0x; exact export recorded when known" }],
-        implementation_status: ImplStatus::Blocked, decompiler_status: ImplStatus::Blocked,
-    },
-    // Game.sqlite/PAL.sqlite evidence checked for reachable extcall 0003_0026 sp_bitblt; promote to extsig.rs when handler EA/export is fully named.
-    ExtSig {
-        category: 3, index: 38, canonical_name: "sp_bitblt", name: "sp_bitblt",
-        game_handler_ea: None, pal_export_name: None, pal_export_ea: None,
-        pop_count: 2, pop_order: AUTO_POP_0003_0026, display_order: ORDER_2, params: AUTO_PARAMS_0003_0026,
-        return_kind: ReturnKind::Void, returns: false,
-        side_effects: &[SideEffect::MutatesSprite],
-        purpose: "Reachable Game.exe extcall 0003:0026 (sp_bitblt) for sprite/render-tree state; parameters are named in runtime pop order and must stay synchronized with pal-vm pop_ext_args.",
-        evidence: &[Evidence { kind: EvidenceKind::GameSqlite, reference: "reverse/Game.sqlite category 3 extcall handler checked for reachable sp_bitblt" }, Evidence { kind: EvidenceKind::Disassembly, reference: "out/extcall_report.json and docs/dis.txt reachable extcall 0003:0026" }, Evidence { kind: EvidenceKind::PalSqlite, reference: "reverse/PAL.sqlite exports checked by subsystem for reachable sp_bitblt; exact export recorded when known" }],
         implementation_status: ImplStatus::Blocked, decompiler_status: ImplStatus::Blocked,
     },
     // Game.sqlite/PAL.sqlite evidence checked for reachable extcall 0003_0027 sp_set_shake; promote to extsig.rs when handler EA/export is fully named.

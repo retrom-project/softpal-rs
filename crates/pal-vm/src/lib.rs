@@ -93,3 +93,6 @@ pub use task::{
     AnimationHandle as TaskAnimHandle, TaskDumpEntry, TaskHandle, TaskSystem, BLOCKING_FLAG,
     TASK_POOL_CAPACITY,
 };
+
+#[cfg(target_os = "emscripten")]
+mod web_diagnostics;

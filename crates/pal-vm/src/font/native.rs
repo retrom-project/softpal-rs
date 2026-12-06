@@ -433,13 +433,14 @@ impl PalFontSystem {
             }
         }
         let scale = PxScale::from(self.fallback_scale());
-        let id = self.fallback.font.glyph_id(ch);
-        let advance = self.fallback.font.as_scaled(scale).h_advance(id).trunc() as i32 as i16;
+        let font = self.fallback.font_for(ch);
+        let id = font.glyph_id(ch);
+        let advance = font.as_scaled(scale).h_advance(id).trunc() as i32 as i16;
         let mut metrics = PalBitmapGlyphRecord32 {
             cell_inc_x: advance,
             ..Default::default()
         };
-        let Some(outline) = self.fallback.font.outline_glyph(id.with_scale(scale)) else {
+        let Some(outline) = font.outline_glyph(id.with_scale(scale)) else {
             return Ok(bitmap::BitmapGlyph {
                 metrics,
                 stride: 0,

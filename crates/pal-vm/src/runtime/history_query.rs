@@ -208,7 +208,10 @@ mod tests {
             graphic_dat: None,
             text_dat_multilingual: false,
             file_dat_layout: FileDatLayout::default(),
-            script_check_value: 0,
+            native_product_value: None,
+            movie_play_argument_count: 2,
+            window_title_argument_count: 2,
+        script_check_value: 0,
             script_entry_pc: 12,
             extended_softpal: false,
             native_build: Default::default(),
@@ -462,13 +465,7 @@ mod tests {
             history_records: vec![[0, 1, 2, 3, 4, 5, 6, 7, 8]],
             ..RuntimeSaveSnapshot::default()
         };
-        let mut bytes = encode_runtime_save_snapshot(&snapshot).unwrap();
-        bytes[8..12].copy_from_slice(&7u32.to_le_bytes());
-        // Locate the old format boundary without depending on later suffixes.
-        let mut cursor = std::io::Cursor::new(&bytes);
-        decode_runtime_save_snapshot(&mut cursor).unwrap();
-        let old_length = cursor.position() as usize;
-        bytes.truncate(old_length);
+        let bytes = legacy_snapshot_fixture(7, &snapshot.history_records);
         let legacy = decode_runtime_save_snapshot(&mut bytes.as_slice()).unwrap();
         assert_eq!(legacy.version, 7);
         assert_eq!(legacy.history_records, snapshot.history_records);

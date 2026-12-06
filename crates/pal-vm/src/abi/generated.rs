@@ -3802,3 +3802,33 @@ pub const CONTRACTS: &[AbiContract] = &[
         ],
     },
 ];
+
+// BEGIN RETROM ABI SUPPLEMENTS
+#[cfg(all(target_arch = "x86", target_os = "windows"))]
+pub mod retrom_win32 {
+    pub type PalVideoPlayOneArgument = unsafe extern "C" fn(filename: *const core::ffi::c_char) -> i32;
+    pub type PalCopySpriteToSpriteRGB = unsafe extern "C" fn(destination: *mut core::ffi::c_void, dx: i32, dy: i32, source: *mut core::ffi::c_void, sx: i32, sy: i32, width: i32, height: i32) -> i32;
+}
+pub const RETROM_ABI_CONTRACTS: &[AbiContract] = &[
+    AbiContract {
+        name: "PalVideoPlayOneArgument",
+        prototype: "int32_t __cdecl PalVideoPlay(const char *filename)",
+        implementation: "runtime/movies.rs::ext_movie_play; assets/native_profile.rs::video_play_argument_count",
+        notes: "Win32 x86 cdecl. Borrows non-null NUL-terminated filename for this call; copies it into video state. Returns 0 on unsupported input/setup failure, 1 on success. The older DLL has no second flags parameter. VM category 11 index 0 pops one signed 32-bit file-string operand and returns 1; VM pointers and PAL pointers remain separate. Recognition follows the exported function and its initialized video-state layout, without game identity checks.",
+        stack_bytes: 4,
+        evidence: &[
+            NativeBuildEvidence {build: "provided PAL video-state layout", address: 0x10017510, binary_sha256: "df283001253314b4da52dee265667067830263102169705e8673144c00fb95f9", evidence: "Game wrapper 0x41c410 calls VM pop 0x430eb0 once, resolves the file string and calls PalVideoPlay. DLL body reads [ebp+8], initializes four consecutive DWORD state lanes and has no [ebp+0xc] load. Rebased global addresses do not identify a game."},
+        ],
+    },
+    AbiContract {
+        name: "PalCopySpriteToSpriteRGB",
+        prototype: "int32_t __cdecl PalCopySpriteToSpriteRGB(void *destination, int32_t dx, int32_t dy, void *source, int32_t sx, int32_t sy, int32_t width, int32_t height)",
+        implementation: "sprite/channel_copy.rs::SpriteSystem::copy_sprite_rgba; runtime/canvas.rs::ext_sp_bitblt",
+        notes: "Win32 x86 cdecl, eight four-byte stack words. Both sprite pointers are borrowed; no ownership transfers. Null destination/source returns 0 and sets native last-error 6; zero width or height returns 0. Valid rectangles copy all four bytes per pixel, including alpha, without blending, top-to-bottom and left-to-right. Source and destination may alias, retaining in-place overlap feedback. Both objects are locked/unlocked and the destination is dirtied. The DLL has unsafe out-of-range arithmetic; the portable adapter bounds/clips rectangles and rejects overflow instead of accessing outside a surface. Portable arena handles are not native pointer values.",
+        stack_bytes: 32,
+        evidence: &[
+            NativeBuildEvidence {build: "provided PAL.dll", address: 0x100104f0, binary_sha256: "ef644698ae94e0cf474e995883a5a00f8e5c7d7c99cdd0fb064e11e28bbf13eb", evidence: "Entry/body loads EBP+8 through EBP+0x24, plain RET; caller MAJOKOI.exe 0x414160 pushes eight words and cleans 32 bytes. DWORD load/store loop 0x10010617..0x1001062d copies RGBA including alpha; null/zero exits 0, completed copy returns 1. VM wrapper 0x417030 pops destination,x,y,width,height,source,source_x,source_y,lane (nine signed words) and calls this export through 0x414160."},
+        ],
+    },
+];
+// END RETROM ABI SUPPLEMENTS

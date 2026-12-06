@@ -249,3 +249,49 @@ fn temp_dir(prefix: &str) -> PathBuf {
     fs::create_dir_all(&path).unwrap();
     path
 }
+
+#[test]
+fn explicit_overlays_prefer_all_loose_files_then_active_archives_then_base() {
+    let dir = temp_dir("pal_ordered_overlays");
+    let first = dir.join(".retrom/patches/first");
+    let second = dir.join(".retrom/patches/second");
+    fs::create_dir_all(&first).unwrap(); fs::create_dir_all(&second).unwrap();
+    let list = make_pac_key("ARCHIVE.DAT", Nls::ShiftJis).unwrap();
+    let image = make_pac_key("shared.pgd", Nls::ShiftJis).unwrap();
+    let fallback = make_pac_key("fallback.pgd", Nls::ShiftJis).unwrap();
+    fs::write(dir.join("data.pac"), make_one_entry_pac(list, b"system")).unwrap();
+    fs::write(dir.join("system.pac"), make_entries_pac(&[(image, b"base"), (fallback, b"base-only")])).unwrap();
+    fs::write(first.join("system.pac"), make_one_entry_pac(image, b"active-archive")).unwrap();
+    fs::write(second.join("shared.pgd"), b"active-loose").unwrap();
+    let mut manager = ResourceManager::bootstrap_with_overlays(&dir, Nls::Gbk, None, false, &[first.clone(), second.clone()]).unwrap();
+    assert_eq!(manager.open("shared.pgd").unwrap().bytes, b"active-loose");
+    fs::remove_file(second.join("shared.pgd")).unwrap();
+    assert_eq!(manager.open("shared.pgd").unwrap().bytes, b"active-archive");
+    assert_eq!(manager.open("fallback.pgd").unwrap().bytes, b"base-only");
+    // An unselected extracted translation folder is an ordinary undeclared
+    // subdirectory. Only the original engine's declared paths participate.
+    fs::create_dir_all(dir.join("unselected_translation")).unwrap();
+    fs::write(dir.join("unselected_translation/shared.pgd"), b"unselected translation").unwrap();
+    let mut original = ResourceManager::bootstrap(&dir, Nls::ShiftJis).unwrap();
+    assert_eq!(original.open("shared.pgd").unwrap().bytes, b"base");
+    assert!(original.open(".retrom/patches/first/system.pac").is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlay_bootstrap_and_display_encoding_preserve_japanese_base_member_keys() {
+    let dir = temp_dir("pal_overlay_boot");
+    let overlay = dir.join(".retrom/patches/chs"); fs::create_dir_all(&overlay).unwrap();
+    fs::write(overlay.join("archive.dat"), b"system").unwrap();
+    fs::write(overlay.join("Script.src"), b"localized script").unwrap();
+    let name = "\u{97f3}\u{58f0}.wav";
+    let key = make_pac_key(name, Nls::ShiftJis).unwrap();
+    fs::write(dir.join("system.pac"), make_one_entry_pac(key, b"original voice")).unwrap();
+    let mut manager = ResourceManager::bootstrap_with_overlays(&dir, Nls::Gbk, None, false, &[overlay]).unwrap();
+    assert_eq!(manager.nls(), Nls::Gbk);
+    assert_eq!(manager.open("Script.src").unwrap().bytes, b"localized script");
+    assert_eq!(manager.open(name).unwrap().bytes, b"original voice");
+    manager.select_archive_profile(0).unwrap();
+    assert_eq!(manager.open("Script.src").unwrap().bytes, b"localized script");
+    fs::remove_dir_all(dir).unwrap();
+}

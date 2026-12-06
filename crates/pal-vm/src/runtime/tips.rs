@@ -943,11 +943,7 @@ mod tests {
 
     #[test]
     fn tips_version_nine_without_tail_loads_as_empty_state() {
-        let vm = runtime();
-        let mut bytes = encode_runtime_save_snapshot(&vm.capture_save_snapshot()).unwrap();
-        let tail = bytes.windows(4).position(|value| value == b"TIP1").unwrap();
-        bytes.truncate(tail);
-        bytes[8..12].copy_from_slice(&9_u32.to_le_bytes());
+        let bytes = legacy_snapshot_fixture(9, &[]);
         let saved = decode_runtime_save_snapshot(&mut bytes.as_slice()).unwrap();
         assert_eq!(saved.version, 9);
         assert_eq!(saved.tips, SavedTipsState::default());
@@ -1188,7 +1184,10 @@ mod tests {
             graphic_dat: None,
             text_dat_multilingual: false,
             file_dat_layout: FileDatLayout::default(),
-            script_check_value: 0,
+            native_product_value: None,
+            movie_play_argument_count: 2,
+            window_title_argument_count: 2,
+        script_check_value: 0,
             script_entry_pc: 12,
             extended_softpal: false,
             native_build: Default::default(),

@@ -20,6 +20,22 @@ impl EngineStartupConfig {
         })
     }
 
+    /// Load boot resources through the same active overlay search as scripts.
+    pub fn load_resources(resources: &mut pal_asset::ResourceManager, nls: Nls) -> anyhow::Result<Self> {
+        let mut optional = |name: &str| -> anyhow::Result<Option<Vec<u8>>> {
+            match resources.open(name) {
+                Ok(asset) => Ok(Some(asset.bytes)),
+                Err(pal_asset::AssetError::AssetNotFound { .. }) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        };
+        Ok(Self {
+            config_dat: optional(ConfigDat::FILE_NAME)?.map(|bytes| ConfigDat::parse(PathBuf::from(ConfigDat::FILE_NAME), &bytes)).transpose()?,
+            system_dat: optional(SystemDat::FILE_NAME)?.map(|bytes| SystemDat::parse(PathBuf::from(SystemDat::FILE_NAME), &bytes)).transpose()?,
+            system_ini: optional("SYSTEM.INI")?.map(|bytes| parse_system_ini(&bytes, nls)).transpose()?,
+        })
+    }
+
     pub fn window_width(&self, fallback: u32) -> u32 {
         self.config_dat
             .as_ref()

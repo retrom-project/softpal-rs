@@ -35,6 +35,7 @@ pub struct TraceConfig {
 pub struct EngineConfig {
     pub game_root: Option<PathBuf>,
     pub nls: Nls,
+    pub overlay_roots: Vec<PathBuf>,
     /// Which field of a multi-language text record the engine displays.
     pub lang: TextLang,
     /// TrueType face used as the text fallback instead of the auto-discovered
@@ -50,6 +51,7 @@ impl Default for EngineConfig {
         Self {
             game_root: None,
             nls: Nls::ShiftJis,
+            overlay_roots: Vec::new(),
             lang: TextLang::Jp,
             font_file: None,
             script_runtime: ScriptRuntimeConfig::default(),
@@ -103,6 +105,12 @@ impl Engine {
         }
     }
 
+    pub fn set_sound_api(&mut self, preloaded: Option<bool>) {
+        if let Some(runtime) = &mut self.runtime {
+            runtime.set_sound_api(preloaded);
+        }
+    }
+
     pub fn set_host_gpu_renderer(&mut self, enabled: bool) {
         self.host_gpu_renderer = enabled;
         if let Some(runtime) = &mut self.runtime {
@@ -119,13 +127,19 @@ impl Engine {
         let (startup_config, resource_manager, core_assets, runtime, last_runtime_status) =
             match &config.game_root {
                 Some(root) => {
-                    let mut startup_config = EngineStartupConfig::load(root, config.nls)?;
-                    let mut resource_manager = ResourceManager::bootstrap_with_path_order(
+                    let mut startup_config = if config.overlay_roots.is_empty() {
+                        EngineStartupConfig::load(root, config.nls)?
+                    } else { EngineStartupConfig::default() };
+                    let mut resource_manager = ResourceManager::bootstrap_with_overlays(
                         root,
                         config.nls,
                         config.lang.archive_list(),
                         crate::assets::native_profile::has_registered_dispatch_exports(root),
+                        &config.overlay_roots,
                     )?;
+                    if !config.overlay_roots.is_empty() {
+                        startup_config = EngineStartupConfig::load_resources(&mut resource_manager, config.nls)?;
+                    }
                     // Releases that keep the whole PAL payload inside data.pac
                     // ship no loose SYSTEM.INI, so the logical size, font type
                     // and font names come from the archived copy. The loose
@@ -845,6 +859,9 @@ impl Engine {
             runtime.effect_frame_presented();
         }
         self.last_scene = Some(scene.clone());
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.set_presented_save_scene(scene.clone());
+        }
 
         if self.pal_debug || pal_debug_frame_enabled(timing.frame_index) {
             let frame_events = runtime_tick

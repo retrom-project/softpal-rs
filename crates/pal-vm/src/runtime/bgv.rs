@@ -38,7 +38,10 @@ mod tests {
                 graphic_dat: None,
                 text_dat_multilingual: false,
                 file_dat_layout: FileDatLayout::default(),
-                script_check_value: 0,
+                native_product_value: None,
+            movie_play_argument_count: 2,
+            window_title_argument_count: 2,
+        script_check_value: 0,
                 script_entry_pc: 12,
                 extended_softpal: false,
             native_build: Default::default(),
@@ -264,9 +267,7 @@ mod tests {
                 .any(|(category, _)| *category == BGV_NAMESPACE));
             assert_eq!(f.vm.game_audio[&(13, 0)], adv);
         }
-        let bytes = encode_runtime_save_snapshot(&RuntimeSaveSnapshot::default()).unwrap();
-        let mut legacy = bytes;
-        legacy[8..12].copy_from_slice(&9u32.to_le_bytes());
+        let legacy = legacy_snapshot_fixture(9, &[]);
         let decoded = decode_runtime_save_snapshot(&mut legacy.as_slice()).unwrap();
         assert!(decoded.bgv_tracks.is_empty());
     }

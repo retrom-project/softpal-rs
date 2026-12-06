@@ -1,3 +1,13 @@
+# Retrom Web fork
+
+`retrom-fork.json` owns the upstream baseline, maintenance branch, adapter ABI and release assets. Develop on `feat/*`, `fix/*`, `build/*` or `sync/upstream-*` from that baseline; keep `main` as the upstream mirror.
+
+Web builds use `.github/rpg-runtime/build-candidate.sh OUTPUT`, with an absolute empty output directory. Read `RETROM.md` when changing the browser bridge, filesystem or release process. Keep source, license and provenance material with each immutable core release. CI has two entry points: pull request Web quality checks and `retrom-core-*` tag releases.
+
+Game sources stay read-only and outside Git and release assets. Changes must follow engine semantics or verified file structures, without branches based on game titles, paths, hashes or private variables. Progress saves must survive a fresh Launch; configuration and read-pointer writes do not count as new gameplay saves.
+
+## Upstream implementation notes
+
 # AGENTS.md
 
 ## Repository expectations

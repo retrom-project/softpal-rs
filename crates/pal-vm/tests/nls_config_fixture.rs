@@ -132,3 +132,20 @@ fn startup_config_reads_system_ini_logical_size_before_vm_runs() {
         (1280, 720)
     );
 }
+
+#[test]
+fn explicit_overlay_boot_resources_override_the_original_startup_configuration() {
+    let root = std::env::temp_dir().join(format!("pal-overlay-startup-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let overlay = root.join(".retrom/patches/translation");
+    std::fs::create_dir_all(&overlay).unwrap();
+    std::fs::write(root.join("SYSTEM.INI"), b"[graphics]\nDEF_CG_WIDTH=640\nDEF_CG_HEIGHT=480\n").unwrap();
+    std::fs::write(overlay.join("SYSTEM.INI"), b"[graphics]\nDEF_CG_WIDTH=1280\nDEF_CG_HEIGHT=720\n").unwrap();
+    let original = EngineStartupConfig::load(&root, Nls::ShiftJis).unwrap();
+    std::fs::write(overlay.join("archive.dat"), b"data").unwrap();
+    let mut resources = ResourceManager::bootstrap_with_overlays(&root, Nls::Gbk, None, false, &[overlay]).unwrap();
+    let patched = EngineStartupConfig::load_resources(&mut resources, Nls::Gbk).unwrap();
+    assert_eq!(original.logical_size(0, 0), (640, 480));
+    assert_eq!(patched.logical_size(0, 0), (1280, 720));
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -6,10 +6,15 @@ use pal_script::{PointTable, ScriptImage};
 use crate::config::SystemDat;
 
 pub(crate) mod native_profile;
+mod native_product;
+mod native_title;
 pub use native_profile::NativeBuild;
 
 #[derive(Debug)]
 pub struct CoreAssets {
+    pub native_product_value: Option<i32>,
+    pub movie_play_argument_count: usize,
+    pub window_title_argument_count: usize,
     /// Exact audited PAL/Game binary pair, independent of script capabilities.
     /// Missing, modified or mismatched binaries leave this Unknown.
     pub native_build: NativeBuild,
@@ -97,6 +102,9 @@ impl CoreAssets {
         let _ = script_image; // release borrow of script.bytes before moving script
 
         Ok(Self {
+            native_product_value: native_product::load(resource_manager.root()),
+            movie_play_argument_count: native_profile::movie_play_argument_count(resource_manager.root()),
+            window_title_argument_count: native_title::argument_count(resource_manager.root()),
             native_build,
             script,
             file_dat,
