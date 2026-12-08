@@ -1,6 +1,6 @@
 export async function checkBridge(create) {
   const failures = [], canvas = document.createElement('canvas');
-  let failExport = true, failEngine = false, saved = false, pointer = 8, game;
+  let failExport = true, failEngine = false, saved = false, pointer = 8, game, maxAudioFrames = 0, audioCalls = 0, bgmCalls = 0, destroyedSinks = 0, bgmRev = 1;
   const module = {
     HEAPU8: new Uint8Array(1024 * 1024), MEMFS: {},
     FS: {mkdirTree() {}, mount() {}, writeFile() {}, readdir: () => ['.', '..', 'save000.dat'],
@@ -12,7 +12,12 @@ export async function checkBridge(create) {
     _sena_host_frame_width: () => 2, _sena_host_frame_height: () => 2,
     _sena_host_scene_texture_count: () => 0, _sena_host_scene_draw_count: () => 0,
     _sena_host_scene_clear_color: () => 0, _sena_host_audio_sink: () => 1,
-    _sena_audio_render_i16() {}, _sena_audio_sink_destroy() {}, _sena_host_destroy() {},
+    _sena_host_enable_bgm_sink: () => 2, _sena_host_bgm_revision: () => bgmRev, _sena_host_bgm_bus_gain: () => 0.75,
+    _sena_audio_render_i16(sinkId, _ptr, count) {
+      if (sinkId === 2) bgmCalls++; else audioCalls++;
+      if (count > maxAudioFrames) maxAudioFrames = count;
+    },
+    _sena_audio_sink_destroy() {destroyedSinks++;}, _sena_host_destroy() {},
     _sena_host_mouse_button() {},
     ccall(name) {
       if (name === 'sena_host_create') return 1;
@@ -40,6 +45,9 @@ export async function checkBridge(create) {
     const before = game.frames();
     for (let i = 0; i < 40 && game.frames() === before; i++) await new Promise(r => setTimeout(r, 5));
     check(game.frames() > before, 'ENGINE_DID_NOT_CONTINUE_AFTER_EXPORT_FAILURE');
+    check(audioCalls > 0 && bgmCalls > 0 && maxAudioFrames <= 16384, 'AUDIO_RENDER_BOUNDS_EXCEEDED');
+    bgmRev++;
+    await new Promise(r => setTimeout(r, 30));
     failExport = false;
     const result = await game.export();
     check(result.snapshot.files[0].data === 'Bw==', 'EXPORT_RETRY_DID_NOT_RECOVER');
@@ -53,4 +61,5 @@ export async function checkBridge(create) {
     URL.revokeObjectURL(engineURL); URL.revokeObjectURL(fontURL);
     delete globalThis.__softpalBridgeTestModule;
   }
+  check(destroyedSinks === 2, 'AUDIO_SINKS_NOT_RELEASED');
 }

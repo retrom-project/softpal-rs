@@ -8,11 +8,14 @@ use crate::config::SystemDat;
 pub(crate) mod native_profile;
 mod native_product;
 mod native_title;
+pub mod text_overlay;
 pub use native_profile::NativeBuild;
+pub use text_overlay::TextOverlay;
 
 #[derive(Debug)]
 pub struct CoreAssets {
     pub native_product_value: Option<i32>,
+    pub native_product_candidates: Vec<i32>,
     pub movie_play_argument_count: usize,
     pub window_title_argument_count: usize,
     /// Exact audited PAL/Game binary pair, independent of script capabilities.
@@ -21,6 +24,7 @@ pub struct CoreAssets {
     pub script: LoadedAsset,
     pub file_dat: LoadedAsset,
     pub text_dat: LoadedAsset,
+    pub text_overlay: TextOverlay,
     pub mem_dat: LoadedAsset,
     pub point_dat: LoadedAsset,
     pub graphic_dat: Option<LoadedAsset>,
@@ -39,6 +43,9 @@ pub struct CoreAssets {
     pub registered_softpal: bool,
     pub point_table: PointTable,
     pub graphic_index: Option<GraphicIndex>,
+    /// Dominant per-extcall VM stack argument counts inferred by linearly
+    /// decoding the loaded Sv20 bytecode.
+    pub script_extcall_arities: BTreeMap<(u16, u16), usize>,
 }
 
 impl CoreAssets {
@@ -70,6 +77,7 @@ impl CoreAssets {
         let file_dat_layout = FileDatLayout::detect(&file_dat.bytes);
         let text_dat = resource_manager.open_decrypting("Text.dat")?;
         let text_dat_multilingual = multilingual_text_table(&text_dat.bytes);
+        let text_overlay = TextOverlay::load(resource_manager, &text_dat)?;
         let mem_dat = resource_manager.open_decrypting("Mem.dat")?;
         let point_dat = resource_manager.open_decrypting("Point.dat")?;
         let point_table = PointTable::parse(&point_dat.bytes)?;
@@ -99,16 +107,40 @@ impl CoreAssets {
             .windows(8)
             .step_by(4)
             .any(|words| words == [0x17, 0x00, 0x01, 0x00, 0x79, 0x00, 0x12, 0x00]);
+        let script_extcall_arities = scan_script_extcall_arities(&script.bytes);
+        let native_product_candidates = native_product::load_candidates(resource_manager.root());
+        let native_product_value = (native_product_candidates.len() == 1)
+            .then(|| native_product_candidates[0]);
+        let movie_play_argument_count = native_profile::movie_play_argument_count_opt(
+            resource_manager.root(),
+        )
+        .or_else(|| {
+            script_extcall_arities
+                .get(&(11, 0))
+                .copied()
+                .filter(|&count| matches!(count, 1 | 2))
+        })
+        .unwrap_or(2);
+        let window_title_argument_count = native_title::argument_count_opt(resource_manager.root())
+            .or_else(|| {
+                script_extcall_arities
+                    .get(&(15, 2))
+                    .copied()
+                    .filter(|&count| matches!(count, 1 | 2))
+            })
+            .unwrap_or(2);
         let _ = script_image; // release borrow of script.bytes before moving script
 
         Ok(Self {
-            native_product_value: native_product::load(resource_manager.root()),
-            movie_play_argument_count: native_profile::movie_play_argument_count(resource_manager.root()),
-            window_title_argument_count: native_title::argument_count(resource_manager.root()),
+            native_product_value,
+            native_product_candidates,
+            movie_play_argument_count,
+            window_title_argument_count,
             native_build,
             script,
             file_dat,
             text_dat,
+            text_overlay,
             mem_dat,
             point_dat,
             graphic_dat,
@@ -120,6 +152,7 @@ impl CoreAssets {
             registered_softpal,
             point_table,
             graphic_index,
+            script_extcall_arities,
         })
     }
 
@@ -132,6 +165,120 @@ impl CoreAssets {
     pub fn legacy_koikake(&self) -> bool {
         self.native_build == NativeBuild::Koikake
     }
+
+    /// Dominant stack argument count pushed before `category:index` in the
+    /// loaded script bytecode, if observed cleanly.
+    pub fn script_arity(&self, category: u16, index: u16) -> Option<usize> {
+        self.script_extcall_arities.get(&(category, index)).copied()
+    }
+
+    /// Infer whether the loaded script uses the three-argument preloaded SE
+    /// contract (`5:0` load with 3 args, `5:1` play with 3 args) instead of the
+    /// combined two/five-argument contract.
+    pub fn script_preloaded_se(&self) -> bool {
+        if self.script_arity(5, 0) == Some(3) || self.script_arity(5, 1) == Some(3) {
+            return true;
+        }
+        if self.script_arity(5, 0) == Some(2) || self.script_arity(5, 1) == Some(5) {
+            return false;
+        }
+        self.extended_softpal
+    }
+
+    /// Recognize the compiler-emitted `18:17 -> ... -> NE reg, expected -> JZ -> ... -> HALT`
+    /// product-id guard immediately after `call_pc` and return the `NE` RHS raw
+    /// operand word (an immediate product value or `0x8000_0001` caller argument).
+    pub fn script_product_guard_operand(&self, call_pc: usize) -> Option<u32> {
+        let bytes = &self.script.bytes;
+        let scan_end = call_pc.checked_add(160)?.min(bytes.len());
+        let mut off = call_pc;
+        let mut ne_rhs = None;
+        let mut after_ne = 0usize;
+        while off + 12 <= scan_end {
+            let word = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+            if word == 0x0001_000D {
+                ne_rhs = Some(u32::from_le_bytes(bytes[off + 8..off + 12].try_into().ok()?));
+                after_ne = off + 12;
+                break;
+            }
+            if word == 0x0001_0017 || word == 0x0001_0018 || word == 0x0001_0015 {
+                break;
+            }
+            off += sv20_instruction_len(word).unwrap_or(4);
+        }
+        let rhs = ne_rhs?;
+        let halt_end = after_ne.checked_add(220)?.min(bytes.len());
+        let mut saw_jz = false;
+        let mut pos = after_ne;
+        while pos + 4 <= halt_end {
+            let word = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?);
+            if word == 0x0001_000A {
+                saw_jz = true;
+            } else if word == 0x0001_0015 && saw_jz {
+                return Some(rhs);
+            } else if word == 0x0001_0018 {
+                break;
+            }
+            pos += sv20_instruction_len(word).unwrap_or(4);
+        }
+        None
+    }
+}
+
+fn sv20_instruction_len(word: u32) -> Option<usize> {
+    if word >> 16 != 0x0001 {
+        return None;
+    }
+    let op = pal_script::opcodes::primary_opcode((word & 0xFFFF) as u16)?;
+    Some((1 + usize::from(op.argc)) * 4)
+}
+
+pub fn scan_script_extcall_arities(bytes: &[u8]) -> BTreeMap<(u16, u16), usize> {
+    let mut histograms: BTreeMap<(u16, u16), BTreeMap<usize, usize>> = BTreeMap::new();
+    let mut pos = 12usize;
+    let mut pushes = 0usize;
+    while pos + 4 <= bytes.len() {
+        let word = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        let Some(len) = sv20_instruction_len(word) else {
+            pos += 4;
+            pushes = 0;
+            continue;
+        };
+        if pos + len > bytes.len() {
+            break;
+        }
+        match word & 0xFFFF {
+            0x001F => {
+                let operand = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+                if operand == 0x9000_0000 {
+                    pushes = 0;
+                } else {
+                    pushes += 1;
+                }
+            }
+            0x0017 => {
+                let ext = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+                let key = ((ext >> 16) as u16, (ext & 0xFFFF) as u16);
+                *histograms.entry(key).or_default().entry(pushes).or_insert(0) += 1;
+                pushes = 0;
+            }
+            9 | 10 | 11 | 21 | 24 | 30 | 32 | 33 => {
+                pushes = 0;
+            }
+            _ => {}
+        }
+        pos += len;
+    }
+    let mut result = BTreeMap::new();
+    for (key, hist) in histograms {
+        let total: usize = hist.values().sum();
+        if let Some((&arity, &count)) = hist.iter().max_by_key(|&(_, &c)| c) {
+            if count * 2 > total {
+                result.insert(key, arity);
+            }
+        }
+    }
+    result
 }
 
 /// Record count the multi-language probe validates before deciding. Enough to
@@ -372,7 +519,15 @@ impl GraphicIndex {
                 // that installs a sprite passes mask -1, so every set bit applies.
                 // +0xC4/+0xD4 belong to a different in-memory wrapper and must
                 // not be read from this file.
-                let priority_lane = if flags & 0x2000 != 0 {
+                // Koikake `sub_419AF0` and `FH.exe` `0x40F5CE` check bit 0
+                // (`flags & 0x0001`) to add `134 * record[+0x64]` to the sprite
+                // priority (for example, `REC_BLANK` / `REC_NEW` with `-1` so
+                // save-slot overlays render above plate buttons). Retain the
+                // `flags & 0x2000` (`+0x68 + 1`) lane fallback when bit 0 is
+                // unset.
+                let priority_lane = if flags & 0x0001 != 0 {
+                    read_i32(bytes, offset + 0x64)?
+                } else if flags & 0x2000 != 0 {
                     read_i32(bytes, offset + 0x68)?.saturating_add(1)
                 } else {
                     0

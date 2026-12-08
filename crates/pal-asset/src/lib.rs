@@ -8,6 +8,7 @@
 //! those names are encoded into the original byte-level PAL lookup keys.
 
 mod archive_dat;
+mod codepage_map;
 mod decrypt;
 mod error;
 mod key;
@@ -17,6 +18,7 @@ mod resource;
 pub mod vfs;
 
 pub use archive_dat::{parse_archive_dat_paths, parse_archive_dat_profile};
+pub use codepage_map::CodepageMap;
 pub use decrypt::{decrypt_dollar_payload, decrypt_pal_dollar_file};
 pub use error::{AssetError, Result};
 pub use key::{make_pac_key, normalize_pal_name_bytes, PacKey};

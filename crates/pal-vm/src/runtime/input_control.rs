@@ -57,8 +57,17 @@ impl ScriptRuntime {
         index: u16,
         input: Option<&PalInputState>,
     ) -> ExtCallOutcome {
+        self.dispatch_input_control_with_arity(index, None, input)
+    }
+
+    pub(super) fn dispatch_input_control_with_arity(
+        &mut self,
+        index: u16,
+        key_cancel_arity: Option<usize>,
+        input: Option<&PalInputState>,
+    ) -> ExtCallOutcome {
         let count = match index {
-            18 => 2,
+            18 => key_cancel_arity.filter(|&n| matches!(n, 1 | 2)).unwrap_or(2),
             54 => 1,
             32..=35 => 0,
             _ => return ExtCallOutcome::Skip,
@@ -69,10 +78,11 @@ impl ScriptRuntime {
         }
         match index {
             18 => {
+                let extended = args.get(1).copied().unwrap_or(0) as u32;
                 self.input_control.keys = args[0] as u32;
-                self.input_control.extended = args[1] as u32;
+                self.input_control.extended = extended;
                 self.input_control.suppressed_keys |= args[0] as u32;
-                self.input_control.suppressed_extended |= args[1] as u32;
+                self.input_control.suppressed_extended |= extended;
                 if let Some(input) = input {
                     self.last_skip_state = self.skip_state(&self.filter_script_input(input));
                 }
@@ -120,12 +130,14 @@ mod tests {
             script: asset("Script.src", script),
             file_dat: asset("File.dat", vec![]),
             text_dat: asset("Text.dat", vec![]),
+            text_overlay: Default::default(),
             mem_dat: asset("Mem.dat", vec![]),
             point_dat: asset("Point.dat", vec![]),
             graphic_dat: None,
             text_dat_multilingual: false,
             file_dat_layout: FileDatLayout::default(),
             native_product_value: None,
+            native_product_candidates: Vec::new(),
             movie_play_argument_count: 2,
             window_title_argument_count: 2,
         script_check_value: 0,
@@ -135,6 +147,7 @@ mod tests {
             registered_softpal: false,
             point_table: PointTable::parse(&[]).unwrap(),
             graphic_index: None,
+            script_extcall_arities: std::collections::BTreeMap::new(),
         }
     }
 

@@ -20,7 +20,8 @@ std::thread_local! {
 }
 
 pub(super) fn decode_static(bytes: &[u8]) -> anyhow::Result<StaticSoundData> {
-    let encoded: Arc<[u8]> = Arc::from(bytes);
+    let payload = super::unwrap_ogg_bytes(bytes).map_or(bytes, |(ogg, _)| ogg);
+    let encoded: Arc<[u8]> = Arc::from(payload);
     if let Some((count, rate)) = container_frame_count(encoded.clone())? {
         if let Some(data) = decode_into_shared(encoded.clone(), count, rate)? {
             return Ok(data);
@@ -29,7 +30,7 @@ pub(super) fn decode_static(bytes: &[u8]) -> anyhow::Result<StaticSoundData> {
     decode_counted(encoded)
 }
 
-fn container_frame_count(encoded: Arc<[u8]>) -> anyhow::Result<Option<(usize, u32)>> {
+pub(super) fn container_frame_count(encoded: Arc<[u8]>) -> anyhow::Result<Option<(usize, u32)>> {
     let ogg = encoded.starts_with(b"OggS");
     let wave = encoded.starts_with(b"RIFF") && encoded.get(8..12) == Some(b"WAVE");
     if !ogg && !wave {

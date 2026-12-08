@@ -68,6 +68,8 @@ mod registered_primary_aliases;
 mod registered_tests;
 #[cfg(test)]
 mod adv_save_tests;
+#[cfg(test)]
+mod audit_regression_tests;
 
 fn primary_extcall_for_profile(opcode: u16, registered: bool) -> Option<(u16, u16)> {
     if registered {
@@ -93,6 +95,10 @@ mod history_navigation;
 use buttons::{ButtonSounds, PendingButtonReaction};
 mod tips;
 use tips::{SavedTipsState, TipsState};
+mod tips_csv;
+use tips_csv::TipsCsvState;
+mod favorites;
+use favorites::FavoritesState;
 use select::SelectSubsystemState;
 
 const DEFAULT_VAR_COUNT: usize = 0x10000;
@@ -332,6 +338,12 @@ pub enum WaitRequest {
     SpriteFx(SpriteHandle),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingVoicePlayWait {
+    slot_mask: u16,
+    return_slot: i32,
+}
+
 #[derive(Debug)]
 pub struct ScriptRuntime {
     pc: u32,
@@ -377,10 +389,25 @@ pub struct ScriptRuntime {
     /// sub_417A30 clears it. The portable VM runs on one engine thread, so this
     /// flag records the observable script state without spawning a Windows worker.
     work_process_attached: bool,
-    /// Portable access/read flags updated by category 18 `update_access` and
-    /// `access_clear`. Native stores packed bits in PAL task data and a file
-    /// access table; Rust keeps the resolved key/id for menu/save predicates.
+    /// Portable access/read flags updated by resource loads, category 18
+    /// `update_access` (`18:14`), and `access_clear` (`18:40`). Bits follow
+    /// native 2-bit slots: bit 0 = seen, bit 1 = new.
     access_updates: BTreeMap<String, u8>,
+    /// Set by category 15 index 3 (`yureaka_cn.exe 0x417B70`), unlocking all
+    /// resource access predicates.
+    access_all_unlocked: bool,
+    /// Per-slot user BGM volume targets written by `bgm_set_volume_users` (`4:5`).
+    bgm_user_volume_percent: BTreeMap<i32, i32>,
+    /// Channel-indexed BGV auto-volume prefix strings from `set_bgv_auto_volume` (`13:23`).
+    bgv_auto_volume_prefixes: BTreeMap<i32, String>,
+    /// Bidirectional button link pairs from `btn_link` (`8:28`) / `btn_get_link` (`8:30`).
+    button_links: BTreeMap<(i32, i32), i32>,
+    /// Per-button tip indices from `btn_set_tips` (`8:31`) / `btn_get_tips` (`8:32`).
+    button_tips: BTreeMap<(i32, i32), i32>,
+    /// Tips CSV dictionary state (`18:82..=87`).
+    tips_csv: TipsCsvState,
+    /// Favorite bookmarks and 4096-word `fav_mem` (`18:60..=73`).
+    favorites: FavoritesState,
     action_state: ActionSubsystemState,
     action_audio_requests: Vec<(i32, bool, i32)>,
     effect_system: PalEffectSystem,
@@ -405,10 +432,6 @@ pub struct ScriptRuntime {
     /// user_mem, system_mem, or Mem.dat's mutable shadow, which scripts use for
     /// persistent settings and menu page requests such as memdat[158].
     memory_state_stack: Vec<ScriptMemorySnapshot>,
-    /// Portable model for category 9 list_stack_push_point/list_stack_pop_count.
-    /// Native stores resolved script addresses in a PalList; Rust stores point
-    /// ids and resolves them through the script point table when needed.
-    list_point_stack: Vec<u32>,
     /// Raw operand word for the current extcall's return destination (a1[184629]).
     extcall_dst_raw: u32,
     extcall_instruction_size: u32,
@@ -564,6 +587,9 @@ pub struct ScriptRuntime {
     se_muted: BTreeMap<i32, bool>,
     /// Native voice_wait stores a wait mask and rewinds PC until the voice checker reports idle.
     pending_voice_wait_slot: Option<i32>,
+    /// Native voice_play with `flags & 2` sets a playing-slot wait bitmask and
+    /// rewinds PC until those channels finish or are cancelled by advance input.
+    pending_voice_play_wait: Option<PendingVoicePlayWait>,
     font_state: PalFontSystem,
     text_state: TextSubsystemState,
     tips_state: TipsState,
@@ -606,6 +632,8 @@ pub struct ScriptRuntime {
     dynamic_string_cursor: usize,
     /// SYSTEM.INI parsed through the selected external NLS.
     system_ini: Option<IniFile>,
+    /// Inferred logical canvas size used when SYSTEM.INI omits `[graphics]` dimensions.
+    fallback_logical_size: Option<(u32, u32)>,
     /// Language field read out of multi-language text records.
     text_lang: TextLang,
     /// TrueType faces the release ships as loose files, in path order.
@@ -631,10 +659,6 @@ pub struct ScriptRuntime {
     pending_gosub_points: VecDeque<u32>,
     /// ADV click waits parked while a modal menu gosub runs on top of them.
     modal_wait_suspensions: Vec<ModalWaitSuspension>,
-    /// Category 9:23 continuation target.  Unlike button callbacks, this is a
-    /// process/menu jump and must not push a return PC or the cleanup routine
-    /// returns to the old per-frame wait loop.
-    pending_jump_point: Option<u32>,
     /// Game category 9:24 stores the menu transition mode consumed by the
     /// subsequent category 9:23 continuation-point switch.  The script still
     /// owns the selected page state in Mem.dat[158].
@@ -790,6 +814,7 @@ struct RetiredSprite {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct GameSpritePlacement {
     arg_count: usize,
+    direct_coords: bool,
     raw_x: i32,
     raw_y: i32,
     raw_z: i32,
@@ -808,6 +833,7 @@ struct GameSpriteWrapperVisual {
     width: u32,
     height: u32,
     arg_count: usize,
+    direct_coords: bool,
     project_native_draw: bool,
 }
 
@@ -887,6 +913,9 @@ struct TextSubsystemState {
     /// TextSetColor changes it.
     text_color: u32,
     text_effect_color: u32,
+    /// Per-speaker color table registered by `text_set_color` (`2:28`), mapping
+    /// slot -> `(speaker_label, text_color, effect_color)`.
+    speaker_colors: BTreeMap<i32, (String, u32, u32)>,
     last_text_value: i32,
     last_text_args: [i32; 4],
     /// Script offset of the most recent `text` command. The native engine
@@ -995,6 +1024,7 @@ impl Default for TextSubsystemState {
             voice_info_enabled: None,
             text_color: 0xFF00_0000,
             text_effect_color: 0xFFFF_FFFF,
+            speaker_colors: BTreeMap::new(),
             last_text_value: 0,
             last_text_args: [0; 4],
             last_text_pc: 0,
@@ -1075,14 +1105,37 @@ struct AdvTextPresentedFrame {
     wait_mark_frame: Option<u32>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingThumbnailScene {
+    scene: crate::scene::FrameScene,
+    width: i32,
+    height: i32,
+    mosaic: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 struct SaveSubsystemState {
     title: i32,
     title_bytes: Vec<u8>,
     thumbnail_size: [i32; 2],
     thumbnail_pixels: Vec<u8>,
+    /// Deferred scene snapshot for save thumbnails/screenshots so ADV dialogue
+    /// ticks do not pay for full-resolution CPU software rasterization until an
+    /// actual save consumes the pixels.
+    pending_thumbnail_scene: Option<PendingThumbnailScene>,
+    /// Full-resolution RGBA frame captured for host save previews, separate
+    /// from the small in-game save-slot thumbnail embedded in `save%03d.dat`.
+    retrom_screenshot: Option<(u32, u32, Vec<u8>)>,
     mosaic_enabled: bool,
+    /// Native save subsystem flag (offset `+0x222c`, initialized to `1` on boot):
+    /// when true, ADV savepoints and `thumbnail_renew` capture the live scene;
+    /// `load_thumbnail(filename)` clears it until `load_thumbnail(0x0FFFFFFF)`.
     capture_from_screen: bool,
+    /// Defers ADV-line thumbnail refresh to the very next `set_presented_save_scene`
+    /// call so the newly composed ADV frame (after any instant BG/sprite update in
+    /// the same tick) is captured before any menu opens.
+    pending_adv_thumbnail_capture: bool,
+    continue_enabled: bool,
     text_rect: [i32; 4],
     font_size: i32,
     font_type: i32,
@@ -1489,6 +1542,13 @@ impl ScriptRuntime {
             run_pipeline: RunPipelineState::default(),
             work_process_attached: false,
             access_updates: BTreeMap::new(),
+            access_all_unlocked: false,
+            bgm_user_volume_percent: BTreeMap::new(),
+            bgv_auto_volume_prefixes: BTreeMap::new(),
+            button_links: BTreeMap::new(),
+            button_tips: BTreeMap::new(),
+            tips_csv: TipsCsvState::default(),
+            favorites: FavoritesState::default(),
             action_state: ActionSubsystemState::default(),
             action_audio_requests: Vec::new(),
             effect_system: PalEffectSystem::new(),
@@ -1504,7 +1564,6 @@ impl ScriptRuntime {
             temp_mem: vec![0; DEFAULT_MEM_SIZE],
             mem_dat_words: Vec::new(),
             memory_state_stack: Vec::new(),
-            list_point_stack: Vec::new(),
             extcall_dst_raw: 0,
             extcall_instruction_size: 12,
             input_control: InputControlState::default(),
@@ -1575,6 +1634,7 @@ impl ScriptRuntime {
             voice_unit_headers: None,
             se_muted: BTreeMap::new(),
             pending_voice_wait_slot: None,
+            pending_voice_play_wait: None,
             font_state: PalFontSystem::new(),
             text_state: TextSubsystemState::default(),
             tips_state: TipsState::default(),
@@ -1587,8 +1647,10 @@ impl ScriptRuntime {
             select_state: SelectSubsystemState::default(),
             save_state: SaveSubsystemState {
                 // Native sub_44D320 initializes the most recently saved slot
-                // (task data + 24) to -1, before any save has been remembered.
+                // (task data + 24) to -1, before any save has been remembered,
+                // and initializes capture_from_screen (+0x222c) to 1.
                 remembered_slot: -1,
+                capture_from_screen: true,
                 ..SaveSubsystemState::default()
             },
             history_state: HistorySubsystemState::default(),
@@ -1597,6 +1659,7 @@ impl ScriptRuntime {
             dynamic_strings: Vec::new(),
             dynamic_string_cursor: 0,
             system_ini: None,
+            fallback_logical_size: None,
             text_lang: TextLang::default(),
             font_face_candidates: Vec::new(),
             loaded_face_path: None,
@@ -1606,7 +1669,6 @@ impl ScriptRuntime {
             frame_events: Vec::new(),
             pending_gosub_points: VecDeque::new(),
             modal_wait_suspensions: Vec::new(),
-            pending_jump_point: None,
             menu_transition_mode: 0,
             system_scratch_value: 0,
             debug_window_state: 0,
@@ -1648,22 +1710,36 @@ impl ScriptRuntime {
         self.history_state.layout_cache = None;
     }
 
-    pub fn set_font_profile(&mut self, registered_softpal: bool, text_dat_multilingual: bool) {
+    pub fn set_font_profile(
+        &mut self,
+        registered_softpal: bool,
+        text_dat_multilingual: bool,
+        legacy_koikake: bool,
+    ) {
         self.font_state.set_profile(if registered_softpal {
             PalFontProfile::Totsulover
         } else if text_dat_multilingual {
             PalFontProfile::LocalizedReference
-        } else {
+        } else if legacy_koikake {
             PalFontProfile::Koikake
+        } else {
+            PalFontProfile::Standard
         });
     }
 
+    pub fn set_fallback_logical_size(&mut self, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
+        self.fallback_logical_size = Some(size);
+        let (logical_w, logical_h) = ini_graphics_size(self.system_ini.as_ref(), size.0, size.1);
+        self.system_state
+            .set_logical_size(logical_w as i32, logical_h as i32);
+    }
+
     pub fn set_system_ini(&mut self, ini: IniFile) {
-        let (width, height) = ini_graphics_size(
-            Some(&ini),
-            FrameScene::PAL_DEFAULT_WIDTH,
-            FrameScene::PAL_DEFAULT_HEIGHT,
-        );
+        let (fb_width, fb_height) = self
+            .fallback_logical_size
+            .unwrap_or((FrameScene::PAL_DEFAULT_WIDTH, FrameScene::PAL_DEFAULT_HEIGHT));
+        let (width, height) = ini_graphics_size(Some(&ini), fb_width, fb_height);
         self.system_state
             .set_logical_size(width as i32, height as i32);
         if let Some(effect) = ini_first_int(&ini, "def_font_effect") {
@@ -1683,6 +1759,7 @@ impl ScriptRuntime {
         font_file: Option<&Path>,
         lang: TextLang,
         text_dat_multilingual: bool,
+        has_text_overlay: bool,
     ) {
         if text_dat_multilingual && self.font_state.profile() != PalFontProfile::Totsulover {
             self.font_state.set_profile(PalFontProfile::LocalizedReference);
@@ -1719,9 +1796,11 @@ impl ScriptRuntime {
         // such a release supplied no face at all. Such a release also asks the
         // player to choose the face on its SYSTEM screen, which reaches the
         // engine as a PAL font type — only where it ships more than one face.
-        if external && (text_dat_multilingual || resource_manager.has_overlays() && font_file.is_some()) {
+        let disable_bitmap = (external && (text_dat_multilingual || (resource_manager.has_overlays() && font_file.is_some())))
+            || (resource_manager.has_overlays() && (has_text_overlay || nls != Nls::ShiftJis));
+        if disable_bitmap {
             self.font_state.set_bitmap_text_enabled(false);
-            self.style_faces_enabled = self.font_face_candidates.len() > 1;
+            self.style_faces_enabled = external && self.font_face_candidates.len() > 1;
         }
         self.ensure_wait_mark_sheet(resource_manager);
     }
@@ -1784,55 +1863,55 @@ impl ScriptRuntime {
 
     pub fn load_portable_system_data(&mut self, root: &Path) {
         let path = portable_system_data_path(root);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let value = value.trim().parse::<i32>().unwrap_or(0);
-            match key.trim() {
-                "master_volume_percent" => self.master_volume_percent = clamp_percent(value),
-                "master_muted" => self.master_muted = value != 0,
-                "bgm_volume_percent" => self.bgm_volume_percent = clamp_percent(value),
-                "bgm_muted" => self.bgm_muted = value != 0,
-                "voice_volume_percent" => self.text_state.voice_volume = clamp_percent(value),
-                "voice_muted" => self.text_state.voice_muted = value != 0,
-                "text_skip_enabled" => self.text_skip_enabled = value != 0,
-                "text_auto_enabled" => self.text_auto_enabled = value != 0,
-                "text_speed_percent" => {
-                    self.system_state.set_text_speed_percent(value);
-                }
-                "auto_speed_percent" => {
-                    self.system_state.set_auto_speed_percent(value);
-                }
-                "skip_gate" => {
-                    self.system_state.set_skip_gate(value);
-                }
-                key => {
-                    if let Some(slot) = key.strip_prefix("se_volume_percent_") {
-                        if let Ok(slot) = slot.parse::<i32>() {
-                            self.se_volume_percent.insert(slot, clamp_percent(value));
-                        }
-                    } else if let Some(slot) = key.strip_prefix("voice_ex_volume_percent_") {
-                        if let Ok(slot) = slot.parse::<i32>() {
-                            self.voice_ex_volume_percent.insert(slot, clamp_percent(value));
-                        }
-                    } else if let Some(slot) = key.strip_prefix("voice_ex_enabled_") {
-                        if let Ok(slot) = slot.parse::<i32>() {
-                            self.voice_ex_enabled.insert(slot, value != 0);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines() {
+                let Some((key, value)) = line.split_once('=') else {
+                    continue;
+                };
+                let value = value.trim().parse::<i32>().unwrap_or(0);
+                match key.trim() {
+                    "master_volume_percent" => self.master_volume_percent = clamp_percent(value),
+                    "master_muted" => self.master_muted = value != 0,
+                    "bgm_volume_percent" => self.bgm_volume_percent = clamp_percent(value),
+                    "bgm_muted" => self.bgm_muted = value != 0,
+                    "voice_volume_percent" => self.text_state.voice_volume = clamp_percent(value),
+                    "voice_muted" => self.text_state.voice_muted = value != 0,
+                    "text_skip_enabled" => self.text_skip_enabled = value != 0,
+                    "text_auto_enabled" => self.text_auto_enabled = value != 0,
+                    "text_speed_percent" => {
+                        self.system_state.set_text_speed_percent(value);
+                    }
+                    "auto_speed_percent" => {
+                        self.system_state.set_auto_speed_percent(value);
+                    }
+                    "skip_gate" => {
+                        self.system_state.set_skip_gate(value);
+                    }
+                    key => {
+                        if let Some(slot) = key.strip_prefix("se_volume_percent_") {
+                            if let Ok(slot) = slot.parse::<i32>() {
+                                self.se_volume_percent.insert(slot, clamp_percent(value));
+                            }
+                        } else if let Some(slot) = key.strip_prefix("voice_ex_volume_percent_") {
+                            if let Ok(slot) = slot.parse::<i32>() {
+                                self.voice_ex_volume_percent.insert(slot, clamp_percent(value));
+                            }
+                        } else if let Some(slot) = key.strip_prefix("voice_ex_enabled_") {
+                            if let Ok(slot) = slot.parse::<i32>() {
+                                self.voice_ex_enabled.insert(slot, value != 0);
+                            }
                         }
                     }
                 }
             }
+            log::debug!(
+                "[trace-save] loaded portable system data {}",
+                path.display()
+            );
         }
-        log::debug!(
-            "[trace-save] loaded portable system data {}",
-            path.display()
-        );
         self.load_portable_system_mem(root);
         self.load_portable_read_lines(root);
+        self.load_portable_access_flags(root);
     }
 
     /// Load the persisted system_mem bank (global script settings, e.g. the
@@ -1907,6 +1986,47 @@ impl ScriptRuntime {
             }
             Err(err) => log::warn!(
                 "[trace-save] ignoring invalid portable read lines {}: {err}",
+                path.display()
+            ),
+        }
+    }
+
+    fn write_portable_access_flags(&self, root: &Path) -> std::io::Result<PathBuf> {
+        let path = portable_access_flags_path(root);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = encode_portable_access_flags(self.access_all_unlocked, &self.access_updates);
+        std::fs::write(&path, bytes)?;
+        log::debug!(
+            "[trace-save] wrote portable access flags {} (all_unlocked={}, entries={})",
+            path.display(),
+            self.access_all_unlocked,
+            self.access_updates.len()
+        );
+        Ok(path)
+    }
+
+    fn load_portable_access_flags(&mut self, root: &Path) {
+        let path = portable_access_flags_path(root);
+        let Ok(bytes) = pal_asset::vfs::read_all(&path)
+            .map_err(|e| std::io::Error::other(e.to_string()))
+        else {
+            return;
+        };
+        match decode_portable_access_flags(&bytes) {
+            Ok((all_unlocked, entries)) => {
+                log::debug!(
+                    "[trace-save] loaded portable access flags {} (all_unlocked={}, entries={})",
+                    path.display(),
+                    all_unlocked,
+                    entries.len()
+                );
+                self.access_all_unlocked = all_unlocked;
+                self.access_updates = entries;
+            }
+            Err(err) => log::warn!(
+                "[trace-save] ignoring invalid portable access flags {}: {err}",
                 path.display()
             ),
         }
@@ -2458,6 +2578,7 @@ impl ScriptRuntime {
                 nls,
                 resource_manager.as_mut().map(|manager| &mut **manager),
                 &body,
+                &name,
             );
             self.text_state.dirty = false;
             self.text_state.presented_frame = None;
@@ -2506,10 +2627,11 @@ impl ScriptRuntime {
                 (compose_adv_text_frame(cache, reveal_limit, animation_progress, None, false), wait_mark)
             });
             if let Some(((width, height, rgba, x, y), wait_mark)) = composed {
-                // Native PAL draws ADV text windows above scene sprites but
-                // below the Game.exe button layer; the synthetic sprite must
-                // join the native depth band or it buries the ADV chrome.
-                let z = adv_text_render_priority(self.sprite_priority_cursor).saturating_add(1);
+                // Native PAL draws ADV text windows above scene sprites (and
+                // above ADV window face sprites like `WIN_BASE01` placed on
+                // negative priority lanes via `face_set`) while staying below
+                // modal popups opened on negative priority cursors.
+                let z = self.adv_text_body_render_priority(sprites, x, y, width, height);
                 let position_z = 0;
                 if let Some(handle) = self.text_state.sprite {
                     let _ = sprites.replace_sprite_surface(
@@ -2536,12 +2658,116 @@ impl ScriptRuntime {
                 ) {
                     self.text_state.sprite = Some(handle);
                 }
-                self.sync_adv_auxiliary_layers(sprites, rebuilt, wait_mark);
+                self.sync_adv_auxiliary_layers(sprites, rebuilt, wait_mark, z);
                 self.restore_pending_action_bindings(sprites);
                 self.text_state.presented_frame = Some(frame_key);
             }
+        } else {
+            // Keep ADV text/name/wait depth aligned if a face window sprite or
+            // priority cursor changed without recomposing the text surface.
+            if let Some(handle) = self.text_state.sprite {
+                if let Some(sprite) = sprites.get(handle) {
+                    let pos = sprite.effective_position();
+                    let w = sprite.source_rect.width().max(0) as u32;
+                    let h = sprite.source_rect.height().max(0) as u32;
+                    let z = self.adv_text_body_render_priority(sprites, pos.x, pos.y, w, h);
+                    let _ = sprites.set_priority(handle, z);
+                    if let Some(wait_handle) = self.text_state.wait_sprite {
+                        let _ = sprites.set_priority(wait_handle, z.saturating_add(1));
+                    }
+                }
+            }
+            if let Some(base_handle) = self.text_state.base_sprite {
+                let _ = sprites.set_priority(
+                    base_handle,
+                    adv_text_render_priority(self.sprite_priority_cursor),
+                );
+            }
+            if let Some(name_handle) = self.text_state.name_sprite {
+                if let Some(sprite) = sprites.get(name_handle) {
+                    let pos = sprite.effective_position();
+                    let w = sprite.source_rect.width().max(0) as u32;
+                    let h = sprite.source_rect.height().max(0) as u32;
+                    let name_z = self.adv_name_render_priority(sprites, pos.x, pos.y, w, h);
+                    let _ = sprites.set_priority(name_handle, name_z);
+                }
+            }
         }
         self.sync_adv_button_chrome_visibility(sprites);
+    }
+
+    fn adv_text_enclosing_face_priority(
+        &self,
+        sprites: &SpriteSystem,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> Option<i32> {
+        if self.sprite_priority_cursor < 0 {
+            return None;
+        }
+        self.game_face_slots
+            .values()
+            .filter_map(|face| self.game_sprites.get(&face.sprite_slot).copied())
+            .filter_map(|handle| sprites.get(handle))
+            .filter(|sprite| sprite_overlaps_rect(sprite, x, y, width, height))
+            .map(|sprite| sprite.effective_priority())
+            .max()
+    }
+
+    fn adv_text_body_render_priority(
+        &self,
+        sprites: &SpriteSystem,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> i32 {
+        let base = adv_text_render_priority(self.sprite_priority_cursor).saturating_add(1);
+        self.adv_text_enclosing_face_priority(sprites, x, y, width, height)
+            .map_or(base, |priority| base.max(priority.saturating_add(1)))
+    }
+
+    fn adv_name_render_priority(
+        &self,
+        sprites: &SpriteSystem,
+        name_x: i32,
+        name_y: i32,
+        width: u32,
+        height: u32,
+    ) -> i32 {
+        let base = adv_text_render_priority(self.sprite_priority_cursor).saturating_add(1);
+        let enclosing_button_priority = self
+            .game_buttons
+            .iter()
+            .filter(|((group, _), _)| *group == self.text_state.button || *group == 0)
+            .filter_map(|(_, entry)| sprites.get(entry.handle))
+            .filter(|sprite| sprite_encloses_point(sprite, name_x, name_y))
+            .map(|sprite| sprite.effective_priority())
+            .max();
+        let enclosing_face_priority =
+            self.adv_text_enclosing_face_priority(sprites, name_x, name_y, width, height);
+        let mut name_z = base;
+        if let Some(priority) = enclosing_button_priority {
+            name_z = name_z.max(priority.saturating_add(1));
+        }
+        if let Some(priority) = enclosing_face_priority {
+            name_z = name_z.max(priority.saturating_add(1));
+        }
+        name_z
+    }
+
+    fn active_adv_text_colors(&self, speaker: &str) -> (u32, u32) {
+        let trimmed = speaker.trim();
+        if !trimmed.is_empty() {
+            for (label, color, effect_color) in self.text_state.speaker_colors.values() {
+                if !label.is_empty() && label == trimmed {
+                    return (*color, *effect_color);
+                }
+            }
+        }
+        (self.text_state.text_color, self.text_state.text_effect_color)
     }
 
     /// Rasterize the whole ADV body text once and split the result into a
@@ -2553,15 +2779,14 @@ impl ScriptRuntime {
         nls: Nls,
         mut resource_manager: Option<&mut ResourceManager>,
         body: &str,
+        speaker: &str,
     ) {
         let saved_size = self.font_state.font_size();
         let saved_color = self.font_state.color();
         let native_text_size = self.text_state.init_font_size().clamp(1, i32::from(u16::MAX)) as u16;
+        let (text_color, text_effect_color) = self.active_adv_text_colors(speaker);
         self.font_state.set_font_size(native_text_size);
-        self.font_state.set_color(
-            self.text_state.text_color,
-            self.text_state.text_effect_color,
-        );
+        self.font_state.set_color(text_color, text_effect_color);
         let (full_text, temporary_size) = parse_pal_text_directives(body);
         if let Some(size) = temporary_size {
             self.font_state.set_font_size(size);
@@ -2608,11 +2833,16 @@ impl ScriptRuntime {
         } else {
             self.text_state.rect[1].saturating_add(18)
         };
-        let y = if has_base_image {
-            // MAIN_BASE00 is a full-width PAL window base.  Game.exe keeps the
-            // window base anchored at TextInit's name-y lane and draws body
-            // glyphs at the separate body-y lane inside that surface.
-            self.text_state.init_name_y()
+        let y = if let Some(base) = base_image.as_ref() {
+            // Full-width PAL ADV window bases carry their stage anchor in the
+            // PGD header offset (`offset_y > 0`, e.g. 554 for a 1280x166 window
+            // on a 1280x720 stage). Fall back to TextInit's name-y lane when
+            // the base image has no explicit vertical offset.
+            if base.offset_y > 0 {
+                base.offset_y
+            } else {
+                self.text_state.init_name_y()
+            }
         } else if text_draw_y != 0 {
             text_draw_y.saturating_sub(18)
         } else if self.text_state.rect[1] != 0 {
@@ -2679,8 +2909,9 @@ impl ScriptRuntime {
         let saved_color = self.font_state.color();
         let (name, temporary_size) = parse_pal_text_directives(name);
         let native_size = self.text_state.init_font_size().clamp(1, i32::from(u16::MAX)) as u16;
+        let (name_color, name_effect_color) = self.active_adv_text_colors(&name);
         self.font_state.set_font_size(temporary_size.unwrap_or(native_size));
-        self.font_state.set_color(self.text_state.text_color, self.text_state.text_effect_color);
+        self.font_state.set_color(name_color, name_effect_color);
         let (name_width, name_height, name_rgba) = self.font_state.rasterize(&name);
         self.font_state.set_font_size(saved_size);
         self.font_state.set_color(saved_color.0, saved_color.1);
@@ -2701,25 +2932,40 @@ impl ScriptRuntime {
             y.saturating_sub(name_surface_height as i32 + 8)
         }
         .saturating_add(i32::from(self.text_state.init_mode() != 1) * 2);
-        // Center the painted glyphs inside the registered plate cell. The
-        // raster's transparent ascent and descent padding is face-dependent.
-        let nameplate = self
+        // Only treat the voice button as a nameplate when its sprite actually
+        // encloses the configured name draw origin. Some games place
+        // `MAIN_BTN_VOICE` as a standalone replay icon at the bottom of the
+        // dialogue box while drawing names over a separate nameplate graphic.
+        let enclosing_voice_plate = self
             .adv_voice_button_key()
             .and_then(|key| self.game_buttons.get(&key))
-            .and_then(|entry| sprites.get(entry.handle));
-        let name_y = nameplate
-            .and_then(|plate| {
-                centered_adv_name_y(
-                    &name_rgba,
-                    name_surface_width,
-                    plate.effective_position().y,
-                    plate.source_rect.height(),
-                )
-            })
-            .unwrap_or(default_name_y);
-        let name_z = nameplate
-            .map(|sprite| sprite.effective_priority().saturating_add(1))
-            .unwrap_or_else(|| adv_text_render_priority(self.sprite_priority_cursor).saturating_add(1));
+            .and_then(|entry| sprites.get(entry.handle))
+            .filter(|plate| sprite_encloses_point(plate, name_x, default_name_y));
+        // Only vertically recenter inside the voice nameplate for the
+        // LocalizedReference TrueType profile; standard bitmap/native profiles
+        // honor the script/SYSTEM.INI `NAME_DRAW_Y` coordinate directly because
+        // nameplate sprites often contain transparent top padding above the art.
+        let name_y = if self.font_state.profile() == PalFontProfile::LocalizedReference {
+            enclosing_voice_plate
+                .and_then(|plate| {
+                    centered_adv_name_y(
+                        &name_rgba,
+                        name_surface_width,
+                        plate.effective_position().y,
+                        plate.source_rect.height(),
+                    )
+                })
+                .unwrap_or(default_name_y)
+        } else {
+            default_name_y
+        };
+        let name_z = self.adv_name_render_priority(
+            sprites,
+            name_x,
+            name_y,
+            name_surface_width,
+            name_surface_height,
+        );
         let position_z = 0;
         if let Some(handle) = self.text_state.name_sprite {
             let _ = sprites.replace_sprite_surface(
@@ -2806,10 +3052,18 @@ impl ScriptRuntime {
         }
     }
 
+    fn adv_face_layers_visible(&self) -> bool {
+        self.text_state.initialized && self.text_state.visible && !self.history_state.active
+    }
+
     fn sync_adv_button_chrome_visibility(&mut self, sprites: &mut SpriteSystem) {
-        let chrome_visible = self.text_state.initialized
-            && self.text_state.visible
-            && !self.history_state.active
+        let face_visible = self.adv_face_layers_visible();
+        for face in self.game_face_slots.values() {
+            if let Some(&handle) = self.game_sprites.get(&face.sprite_slot) {
+                let _ = sprites.view_ctrl(handle, face_visible);
+            }
+        }
+        let chrome_visible = face_visible
             && self
                 .text_state
                 .sprite
@@ -2833,9 +3087,21 @@ impl ScriptRuntime {
             .max()
             .unwrap_or(0);
         let voice_button = self.adv_voice_button_key();
+        let voice_button_is_nameplate = voice_button
+            .and_then(|key| self.game_buttons.get(&key))
+            .and_then(|entry| sprites.get(entry.handle))
+            .is_some_and(|sprite| {
+                let nx = self.text_state.init_name_x();
+                let ny = self.text_state.init_name_y();
+                (nx == 0 && ny == 0) || sprite_encloses_point(sprite, nx, ny)
+            });
         for (&key @ (group, _), entry) in &self.game_buttons {
             if Some(key) == voice_button {
-                let show_plate = self.text_state.name_sprite.is_some() || entry.enabled;
+                let show_plate = if voice_button_is_nameplate {
+                    self.text_state.name_sprite.is_some() || entry.enabled
+                } else {
+                    entry.enabled
+                };
                 sprites.view_ctrl(entry.handle, chrome_visible && entry.visible && show_plate);
                 continue;
             }
@@ -2848,8 +3114,27 @@ impl ScriptRuntime {
             let inline_quick_button = menu_bases.is_none()
                 && (entry.name.eq_ignore_ascii_case("MAIN_BTN_QSAVE")
                     || entry.name.eq_ignore_ascii_case("MAIN_BTN_QLOAD"));
+            let script_driven_menu = menu_bases.is_some_and(|(compact, expanded, _)| {
+                self.adv_menu_script_driven(sprites, compact, expanded)
+            });
             let visible = if let Some((compact, expanded, panel_left)) = menu_bases {
-                if entry.handle == compact {
+                if script_driven_menu {
+                    let compact_visible = Self::sprite_effective_alpha(sprites, compact) > 0;
+                    let expanded_visible = Self::sprite_effective_alpha(sprites, expanded) > 0;
+                    if entry.handle == compact {
+                        chrome_visible && entry.visible && compact_visible
+                    } else if entry.handle == expanded {
+                        chrome_visible && entry.visible && expanded_visible
+                    } else {
+                        let on_panel = sprites
+                            .get(entry.handle)
+                            .is_some_and(|sprite| sprite.effective_position().x >= panel_left);
+                        chrome_visible
+                            && entry.visible
+                            && entry.enabled
+                            && (!on_panel || expanded_visible)
+                    }
+                } else if entry.handle == compact {
                     chrome_visible && entry.visible && !self.adv_menu_expanded
                 } else if entry.handle == expanded {
                     chrome_visible && entry.visible && self.adv_menu_expanded
@@ -2885,6 +3170,24 @@ impl ScriptRuntime {
         })?.1;
         let panel_left = sprites.get(expanded.handle)?.effective_position().x;
         Some((compact.handle, expanded.handle, panel_left))
+    }
+
+    fn sprite_effective_alpha(sprites: &SpriteSystem, handle: SpriteHandle) -> u8 {
+        sprites.get(handle).map_or(0, |sprite| {
+            (i16::from(sprite.color.alpha()) + sprite.action_lanes.alpha).clamp(0, 255) as u8
+        })
+    }
+
+    /// Returns true when the script itself manages the paired ADV menu bases
+    /// via opacity changes/animations rather than leaving both fully opaque.
+    fn adv_menu_script_driven(
+        &self,
+        sprites: &SpriteSystem,
+        compact: SpriteHandle,
+        expanded: SpriteHandle,
+    ) -> bool {
+        Self::sprite_effective_alpha(sprites, compact) < 255
+            || Self::sprite_effective_alpha(sprites, expanded) < 255
     }
 
     pub fn consume_text_reveal_push(&mut self, input: &PalInputState) -> bool {
@@ -3200,6 +3503,41 @@ impl ScriptRuntime {
         // to `sub_43C2C0`, which resolves the ADV voice/face lane. In source
         // order this is slot 3.
         self.text_state.last_text_args[3]
+    }
+
+    pub(super) fn current_adv_text_fields(&self, assets: &CoreAssets, nls: Nls) -> (String, String, String) {
+        let name = self
+            .resolve_script_string(self.text_name_value(), assets, nls)
+            .unwrap_or_default();
+        let voice = self
+            .resolve_resource_string(self.text_voice_value(), assets, nls)
+            .or_else(|| self.resolve_script_string(self.text_voice_value(), assets, nls))
+            .unwrap_or_default();
+        let body = self
+            .resolve_script_string(self.text_body_value(), assets, nls)
+            .unwrap_or_default();
+        (name, voice, body)
+    }
+
+    /// Game category 2 index 35 (`get_text`, `mekuiro.exe 0x43BD30`): pops
+    /// three dynamic string handles `(dst_name, dst_voice, dst_text)` and copies
+    /// the current ADV speaker, voice filename, and body text into them.
+    fn ext_get_text(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
+        let args = self.pop_ext_args(3);
+        if args.len() != 3 {
+            return ExtCallOutcome::Block;
+        }
+        if !is_dynamic_string_handle(args[0])
+            || !is_dynamic_string_handle(args[1])
+            || !is_dynamic_string_handle(args[2])
+        {
+            return ExtCallOutcome::Value(0);
+        }
+        let (name, voice, body) = self.current_adv_text_fields(assets, nls);
+        self.replace_dynamic_string(args[0], name);
+        self.replace_dynamic_string(args[1], voice);
+        self.replace_dynamic_string(args[2], body);
+        ExtCallOutcome::Value(1)
     }
 
     /// Game.exe `sub_43C2C0` resolves the ADV voice lane via `sub_44B1E0`,
@@ -3728,12 +4066,16 @@ impl ScriptRuntime {
             self.pal_time_ms.wrapping_sub(start) < self.button_input_block_duration) {
             return ButtonInputOutcome::default();
         }
-        let completed_reaction = self.poll_button_reactions(audio.as_deref_mut(), input);
+        let completed_groups = self.poll_button_reactions(audio.as_deref_mut(), input);
+        let completed_reaction = !completed_groups.is_empty();
         let pending_reaction = self.button_reaction_pending();
         let (mouse_x, mouse_y) = input.mouse_position();
+        let fallback_menu_bases = self.adv_menu_bases(sprites).filter(|&(compact, expanded, _)| {
+            !self.adv_menu_script_driven(sprites, compact, expanded)
+        });
         if input.mouse_push(PalMouseButton::Left)
             && !self.adv_menu_expanded
-            && self.adv_menu_bases(sprites).is_some_and(|(compact, _, _)| {
+            && fallback_menu_bases.is_some_and(|(compact, _, _)| {
                 sprites.get(compact).is_some_and(|sprite| {
                     let pos = sprite.effective_position();
                     sprite.visible
@@ -3754,7 +4096,7 @@ impl ScriptRuntime {
         }
         if input.mouse_push(PalMouseButton::Left)
             && self.adv_menu_expanded
-            && self.adv_menu_bases(sprites).is_some_and(|(_, expanded, _)| {
+            && fallback_menu_bases.is_some_and(|(_, expanded, _)| {
                 sprites.get(expanded).is_some_and(|sprite| {
                     let pos = sprite.effective_position();
                     sprite.visible
@@ -3804,8 +4146,16 @@ impl ScriptRuntime {
                 self.button_release_capture = hovered;
                 None
             } else {
-                let result = hovered_by_group.iter().find_map(|&(group, index)|
-                    index.filter(|_| self.button_group_release_capture.contains_key(&group)).map(|i| (group, i)));
+                let same_frame_click =
+                    input.mouse_push(PalMouseButton::Left) && input.mouse_pull(PalMouseButton::Left);
+                let result = hovered_by_group.iter().find_map(|&(group, index)| {
+                    index
+                        .filter(|_| {
+                            self.button_group_release_capture.contains_key(&group)
+                                || same_frame_click
+                        })
+                        .map(|i| (group, i))
+                });
                 self.button_group_release_capture.clear();
                 self.button_release_capture = None;
                 result
@@ -3813,7 +4163,10 @@ impl ScriptRuntime {
         } else {
             hovered_by_group.iter().find_map(|&(group, index)| index.and_then(|index| {
                 let entry = self.game_buttons.get(&(group, index))?;
-                let eligible = if entry.native_flags & 1 != 0 {
+                // Older 2009-2011 SoftPAL releases pass flag=0 for ordinary
+                // click buttons (or omit the 7th arg), whereas 2012+ releases
+                // pass flag=1 for push and flag=2 for repeat.
+                let eligible = if entry.native_flags == 0 || (entry.native_flags & 1 != 0) {
                     input.mouse_push(PalMouseButton::Left)
                 } else {
                     entry.native_flags & 2 != 0
@@ -3829,11 +4182,16 @@ impl ScriptRuntime {
             log::debug!("[trace-button] pending group={group} index={index} release={} pos=({mouse_x},{mouse_y})", self.button_release_mode);
         }
         let hover_callbacks: Vec<_> = hovered_by_group.iter().copied()
-            .filter(|(group, _)| reaction.is_none_or(|(pending, _)| pending != *group)).collect();
+            .filter(|(group, _)| {
+                reaction.is_none_or(|(pending, _)| pending != *group)
+                    && !completed_groups.contains(group)
+            })
+            .collect();
         for &(group, index) in &hover_callbacks {
             self.update_button_hover_sound(group, index, audio.as_deref_mut());
         }
-        outcome.callback_queued = self.update_button_hover_callbacks(&hover_callbacks, input);
+        outcome.callback_queued =
+            completed_reaction || self.update_button_hover_callbacks(&hover_callbacks, input);
         // Native shortcut polling walks slots in ascending order and dispatches
         // only the first match. Older EXEs reject every stable held key; the
         // registered build permits held arrows. Repeat is a PAL output mask.
@@ -4002,28 +4360,6 @@ impl ScriptRuntime {
             RuntimeStatus::Running { .. } => {}
         }
 
-        // Inject pending script continuations before the script resumes.
-        if let Some(point_id) = self.pending_jump_point.take() {
-            match assets.point_table.resolve_target_pc(point_id) {
-                Ok(Some(target_pc)) => {
-                    self.pc = target_pc;
-                    log::debug!(
-                        "[trace-system] injected jump point[{point_id}] -> 0x{target_pc:08X}"
-                    );
-                }
-                Ok(None) => {
-                    log::warn!(
-                        "[trace-system] jump point[{point_id}] resolved to no-op target, skipped"
-                    );
-                }
-                Err(err) => {
-                    log::warn!(
-                        "[trace-system] jump point[{point_id}] resolve failed: {err}, skipped"
-                    );
-                }
-            }
-        }
-
         self.inject_pending_button_callbacks(&assets.point_table);
 
         self.frame_events.clear();
@@ -4100,6 +4436,12 @@ impl ScriptRuntime {
                     let is_adv_wait = std::mem::take(&mut self.adv_wait_checkpoint_pending);
                     if self.save_state.armed && is_adv_wait
                         && matches!(req, WaitRequest::Click | WaitRequest::AutoClickOrTime(_)) {
+                        if self.save_state.capture_from_screen {
+                            if let Some(sprites_ref) = sprites.as_deref() {
+                                self.capture_thumbnail(sprites_ref);
+                            }
+                            self.save_state.pending_adv_thumbnail_capture = true;
+                        }
                         let mut snapshot = self.capture_resumable_scene(sprites.as_deref());
                         snapshot.resume_wait_click = true;
                         // The parked line is fully revealed on restore, so its
@@ -4328,7 +4670,7 @@ impl ScriptRuntime {
         mem_dat: &[u8],
         assets: &CoreAssets,
         resource_manager: Option<&mut ResourceManager>,
-        mut sprites: Option<&mut SpriteSystem>,
+        sprites: Option<&mut SpriteSystem>,
         task_system: Option<&mut TaskSystem>,
         audio: Option<&mut AudioSystem>,
         input: Option<&PalInputState>,
@@ -4384,12 +4726,19 @@ impl ScriptRuntime {
             }
             9 => {
                 // jmp_operand: one operand whose VALUE is the point_id to jump to.
+                // Legacy PAL 224/236 select blocks encode each choice's target
+                // point as an inline `jmp_point` immediately before `push text;
+                // extcall 6:2` while `select_state.collecting` is active.
                 let point_op = self.fetch_operand(script)?;
                 let point_id = self.eval_operand(point_op, mem_dat)? as u32;
                 self.vm_trace(format_args!(
                     "  op jmp point_operand={point_op} point={point_id}"
                 ));
-                self.jump_point(point_table, point_id)?;
+                if self.select_state.collecting && self.select_state.legacy_jmp_target {
+                    self.select_state.pending_point_id = Some(point_id);
+                } else {
+                    self.jump_point(point_table, point_id)?;
+                }
             }
             10 => {
                 let point_id = self.fetch_u32(script)?;
@@ -4404,16 +4753,14 @@ impl ScriptRuntime {
                 }
             }
             11 => {
-                // Newer sub_458C10 resolves the operand through sub_458740,
-                // including variable/argument references used by SE callbacks.
-                let point_id = if assets.registered_softpal {
-                    let point = self.fetch_operand(script)?;
-                    self.eval_operand(point, mem_dat)? as u32
-                } else {
-                    self.fetch_u32(script)?
-                };
+                // Native gosub_point resolves its target through the standard
+                // operand evaluator (`sub_419B90` / `sub_458740`) across both
+                // standard and registered SoftPAL builds, supporting immediate
+                // point IDs as well as indirect variable/table function pointers.
+                let point = self.fetch_operand(script)?;
+                let point_id = self.eval_operand(point, mem_dat)? as u32;
                 self.vm_trace(format_args!(
-                    "  op gosub point={point_id} return_pc=0x{:08X}",
+                    "  op gosub point_operand={point} point={point_id} return_pc=0x{:08X}",
                     self.pc
                 ));
                 self.call_stack.push(self.pc);
@@ -4531,9 +4878,11 @@ impl ScriptRuntime {
                     }
                     ExtCallOutcome::Skip => {
                         let name_str = name.unwrap_or("?");
-                        let cleanup_count = registered_sig.map(|sig| sig.pop_count).or_else(|| lookup_sig(category, index)
+                        let cleanup_count = registered_sig
                             .map(|sig| sig.pop_count)
-                            .or_else(|| observed_pop_count(category, index)));
+                            .or_else(|| lookup_sig(category, index).map(|sig| sig.pop_count))
+                            .or_else(|| observed_pop_count(category, index))
+                            .or_else(|| assets.script_arity(category, index));
                         if let Some(count) = cleanup_count {
                             let dropped = self.pop_ext_args(count);
                             self.vm_trace(format_args!(
@@ -5163,7 +5512,11 @@ impl ScriptRuntime {
         self.effect_system.set_registered_profile(assets.registered_softpal, assets.extended_softpal);
         // Script metadata distinguishes the three audited releases; it is not
         // a universal PAL version detector for unknown games.
-        self.set_font_profile(assets.registered_softpal, assets.text_dat_multilingual);
+        self.set_font_profile(
+            assets.registered_softpal,
+            assets.text_dat_multilingual,
+            assets.legacy_koikake(),
+        );
         let nls = resource_manager.as_ref().map(|manager| manager.nls()).unwrap_or(Nls::ShiftJis);
         if let Some(sprites) = sprites.as_deref_mut() {
             sprites.set_registered_profile(assets.registered_softpal);
@@ -5171,68 +5524,117 @@ impl ScriptRuntime {
         if assets.registered_softpal {
             match (category, index) {
                 (11, 8..=13) => return self.dispatch_movie_control(index, audio),
-                (2, 47) => {
-                    let args = self.pop_ext_args(3);
-                    if args.len() != 3 { return ExtCallOutcome::Block; }
-                    self.registered_text_animation = Some(TextAnimationMode { kind: args[0], fade: args[1] != 0, space_skip: args[2] != 0 });
-                    self.text_state.dirty = true;
-                    return ExtCallOutcome::Continue;
-                }
                 (9, 63) => return ExtCallOutcome::Value(i32::from(self.host_active)),
                 (18, 127) => return ExtCallOutcome::Value(self.last_window_mode_change_ms as i32),
-                (18, 96) => return ExtCallOutcome::Value(if self.host_gpu_renderer { 8 } else { 0 }),
-                (18, 88) => return ExtCallOutcome::Value(host_queries::network_status().unwrap_or(0) as i32),
-                (18, 89) => return ExtCallOutcome::Value(i32::from(self.host_touch_available)),
-                (5, 8..=12) => return self.dispatch_registered_se_info(index, assets, nls),
                 (5, 0..=7 | 13..=18) => return self.dispatch_registered_se(index, assets, nls, resource_manager, audio, input),
-                (18, 97 | 98) => {
-                    let args = self.pop_ext_args(2);
-                    if args.len() != 2 { return ExtCallOutcome::Block; }
-                    let value = if index == 97 {
-                        host_queries::memory_status(args[0])
-                    } else {
-                        resource_manager.as_ref().and_then(|manager| host_queries::disk_status(args[0], manager.root()))
-                    }.unwrap_or(0) >> 20;
-                    // Native shifts the complete 64-bit value before writing
-                    // its high word, even for memory-load selector zero.
-                    if args[1] >= 0 {
-                        if let Some(slot) = self.temp_mem.get_mut(args[1] as usize) {
-                            *slot = (value >> 32) as i32;
-                        }
-                    }
-                    return ExtCallOutcome::Value(value as i32);
-                }
-                (18, 99) => {
-                    let args = self.pop_ext_args(1);
-                    let Some(&selector) = args.first() else { return ExtCallOutcome::Block; };
-                    return ExtCallOutcome::Value(host_queries::os_version(selector).unwrap_or(0) as i32);
-                }
-                (18, 90) => return self.dispatch_registered_debug(assets, nls),
                 (3, 82..=84) => return self.dispatch_target_render(index, sprites),
-                (10, 37..=39) => return self.dispatch_history_navigation(index, resource_manager.as_deref(), sprites),
-                (18, 54) => {
-                    self.capture_save_checkpoint(assets, nls, sprites.as_deref());
-                    self.capture_history_checkpoint(sprites.as_deref());
-                    return ExtCallOutcome::Continue;
-                }
-                (9, 57) => {
-                    let args = self.pop_ext_args(1);
-                    let Some(&target) = args.first() else { return ExtCallOutcome::Block; };
-                    self.history_navigation.target = Some(target as u32);
-                    return ExtCallOutcome::Continue;
-                }
-                (3, 59) => {
-                    if self.pop_ext_args(2).len() != 2 { return ExtCallOutcome::Block; }
-                    return ExtCallOutcome::Continue;
-                }
-                (18, 91) => {
-                    let args = self.pop_ext_args(1);
-                    let Some(&enabled) = args.first() else { return ExtCallOutcome::Block; };
-                    self.system_state.set_touch_enabled(enabled != 0);
-                    return ExtCallOutcome::Value(1);
-                }
                 _ => {}
             }
+        }
+        // Modern SoftPAL extcalls verified identical across standard PAL 255..300
+        // and registered builds; these are gated by their own state or call-site
+        // rather than `assets.registered_softpal`.
+        match (category, index) {
+            (2, 47) => {
+                let args = self.pop_ext_args(3);
+                if args.len() != 3 { return ExtCallOutcome::Block; }
+                self.registered_text_animation = Some(TextAnimationMode { kind: args[0], fade: args[1] != 0, space_skip: args[2] != 0 });
+                self.text_state.dirty = true;
+                return ExtCallOutcome::Continue;
+            }
+            (3, 59) => {
+                if self.pop_ext_args(2).len() != 2 { return ExtCallOutcome::Block; }
+                return ExtCallOutcome::Continue;
+            }
+            (5, 8..=12) => return self.dispatch_registered_se_info(index, assets, nls),
+            (9, 57) => {
+                let args = self.pop_ext_args(1);
+                let Some(&target) = args.first() else { return ExtCallOutcome::Block; };
+                self.history_navigation.target = Some(target as u32);
+                return ExtCallOutcome::Continue;
+            }
+            (10, 37..=39) => return self.dispatch_history_navigation(index, resource_manager.as_deref(), sprites),
+            (18, 54) => {
+                self.capture_save_checkpoint(assets, nls, sprites.as_deref());
+                self.capture_history_checkpoint(sprites.as_deref());
+                return ExtCallOutcome::Continue;
+            }
+            (18, 88) => return ExtCallOutcome::Value(host_queries::network_status().unwrap_or(0) as i32),
+            (18, 89) => return ExtCallOutcome::Value(i32::from(self.host_touch_available)),
+            (18, 90 | 92) => return self.dispatch_registered_debug(assets, nls),
+            (18, 91) => {
+                let args = self.pop_ext_args(1);
+                let Some(&enabled) = args.first() else { return ExtCallOutcome::Block; };
+                self.system_state.set_touch_enabled(enabled != 0);
+                return ExtCallOutcome::Value(1);
+            }
+            (18, 93 | 94) => {
+                // Native `mekuiro.exe 0x41B540` / `0x41B590`: MaxTextureWidth /
+                // MaxTextureHeight when D3D (`Pal3DIs`) is active, else 0.
+                return ExtCallOutcome::Value(if self.host_gpu_renderer { 4096 } else { 0 });
+            }
+            (18, 95) => {
+                // Native `mekuiro.exe 0x41B5E0`: returns 1 only when D3D forces
+                // power-of-two textures (`D3DPTEXTURECAPS_POW2`); WebGL/software
+                // surfaces accept non-power-of-two sizes cleanly.
+                return ExtCallOutcome::Value(0);
+            }
+            (18, 96) => return ExtCallOutcome::Value(if self.host_gpu_renderer { 8 } else { 0 }),
+            (18, 97 | 98) => {
+                let args = self.pop_ext_args(2);
+                if args.len() != 2 { return ExtCallOutcome::Block; }
+                let value = if index == 97 {
+                    host_queries::memory_status(args[0])
+                } else {
+                    resource_manager.as_ref().and_then(|manager| host_queries::disk_status(args[0], manager.root()))
+                }.unwrap_or(0) >> 20;
+                // Native shifts the complete 64-bit value before writing
+                // its high word, even for memory-load selector zero.
+                if args[1] >= 0 {
+                    if let Some(slot) = self.temp_mem.get_mut(args[1] as usize) {
+                        *slot = (value >> 32) as i32;
+                    }
+                }
+                return ExtCallOutcome::Value(value as i32);
+            }
+            (18, 99) => {
+                let args = self.pop_ext_args(1);
+                let Some(&selector) = args.first() else { return ExtCallOutcome::Block; };
+                return ExtCallOutcome::Value(host_queries::os_version(selector).unwrap_or(0) as i32);
+            }
+            (18, 100) => {
+                // Native `mekuiro.exe 0x41B9D0`: D3D display mode enumeration
+                // (`selector`, `mode_index`): 0=count, 1=width, 2=height, 3=refresh_hz.
+                let args = self.pop_ext_args(2);
+                if args.len() != 2 { return ExtCallOutcome::Block; }
+                if !self.host_gpu_renderer {
+                    return ExtCallOutcome::Value(0);
+                }
+                let (logical_w, logical_h) = self.logical_size();
+                let value = match args[0] {
+                    0 => 1,
+                    1 => logical_w as i32,
+                    2 => logical_h as i32,
+                    3 => 60,
+                    _ => 0,
+                };
+                return ExtCallOutcome::Value(value);
+            }
+            (18, 106) => {
+                // Native `mekuiro.exe 0x41BE80`: `PalSetPow(enabled)` pops 1 flag.
+                if self.pop_ext_args(1).len() != 1 { return ExtCallOutcome::Block; }
+                return ExtCallOutcome::Value(1);
+            }
+            (18, 108 | 111) => {
+                // Native `mekuiro.exe 0x41BFC0` / `0x41C1D0`: 0-arg runtime mode
+                // and task-flag queries (0 in standard gameplay).
+                return ExtCallOutcome::Value(0);
+            }
+            (18, 110) => {
+                // Native `mekuiro.exe 0x41C260`: available GPU texture memory in MB.
+                return ExtCallOutcome::Value(if self.host_gpu_renderer { 512 } else { 0 });
+            }
+            _ => {}
         }
         let nls = resource_manager
             .as_ref()
@@ -5290,29 +5692,92 @@ impl ScriptRuntime {
         }
 
         if category == 9 && matches!(index, 18 | 32..=35 | 54) {
-            return self.dispatch_input_control(index, input);
+            return self.dispatch_input_control_with_arity(
+                index,
+                assets.script_arity(9, 18),
+                input,
+            );
         }
         if category == 6 {
             return self.dispatch_select_ext(index, assets, nls, resource_manager, sprites, input);
         }
 
         if category == 13 {
-            return self.dispatch_voice_ext(index, assets, nls, resource_manager, audio);
+            return self.dispatch_voice_ext(index, assets, nls, resource_manager, audio, input);
         }
 
-        if category == 15 && index == 2 {
-            return self.ext_set_window_text(assets, nls, sprites.as_deref());
+        if category == 15 {
+            match index {
+                0 => {
+                    // Native `debug_print(msg)` (`FH.exe 0x40B2B0`, `mekuiro.exe 0x40F6C0`):
+                    // pops 1 string handle and prints when debug mode is active.
+                    let args = self.pop_ext_args(1);
+                    let Some(&msg_id) = args.first() else {
+                        return ExtCallOutcome::Block;
+                    };
+                    if log::log_enabled!(log::Level::Debug) {
+                        let msg = self
+                            .resolve_script_string(msg_id, assets, nls)
+                            .unwrap_or_default();
+                        log::debug!("[pal-script] debug_print: {msg}");
+                    }
+                    return ExtCallOutcome::Value(1);
+                }
+                1 => {
+                    // Native `messagebox(msg)` (`FH.exe 0x40B230`, `mekuiro.exe 0x40F620`):
+                    // pops 1 string handle and shows a Win32 alert dialog.
+                    let args = self.pop_ext_args(1);
+                    let Some(&msg_id) = args.first() else {
+                        return ExtCallOutcome::Block;
+                    };
+                    let msg = self
+                        .resolve_script_string(msg_id, assets, nls)
+                        .unwrap_or_default();
+                    log::warn!("[pal-script] messagebox: {msg}");
+                    return ExtCallOutcome::Value(1);
+                }
+                2 => return self.ext_set_window_text(assets, nls, sprites.as_deref()),
+                3 => {
+                    // Native `yureaka_cn.exe 0x417B70`: pops 0, sets every access
+                    // flag byte to 0xFF (unlocking all gallery/access predicates).
+                    self.pop_ext_args(0);
+                    self.access_all_unlocked = true;
+                    for flags in self.access_updates.values_mut() {
+                        *flags = 3;
+                    }
+                    if let Some(manager) = resource_manager.as_deref() {
+                        match self.write_portable_access_flags(manager.root()) {
+                            Ok(_) => Self::notify_retrom_system_save(manager.root()),
+                            Err(err) => {
+                                log::warn!("[trace-save] access unlock persist failed: {err}");
+                            }
+                        }
+                    }
+                    return ExtCallOutcome::Value(1);
+                }
+                _ => {}
+            }
         }
 
         if let Some(name) = ext_opcode(category, index).and_then(|opcode| opcode.name) {
-            match name {
-                "key_canncel" => return self.dispatch_input_control(18, input),
-                "get_pull_key" => return self.dispatch_input_control(32, input),
-                "get_on_key" => return self.dispatch_input_control(33, input),
-                "get_push_key" => return self.dispatch_input_control(34, input),
-                "input_clear" => return self.dispatch_input_control(35, input),
-                "get_async_key" => return self.dispatch_input_control(54, input),
-                "text_init" => {
+            // Every name-based arm is strictly guarded by its true SoftPAL
+            // category because `opcodes.rs` contains over-read table spillovers
+            // across adjacent categories (e.g. `3:63` -> `historybegin`,
+            // `18:115` -> `run_no_wait`).
+            match (category, name) {
+                (9, "key_canncel") => {
+                    return self.dispatch_input_control_with_arity(
+                        18,
+                        assets.script_arity(9, 18),
+                        input,
+                    )
+                }
+                (9, "get_pull_key") => return self.dispatch_input_control(32, input),
+                (9, "get_on_key") => return self.dispatch_input_control(33, input),
+                (9, "get_push_key") => return self.dispatch_input_control(34, input),
+                (9, "input_clear") => return self.dispatch_input_control(35, input),
+                (9, "get_async_key") => return self.dispatch_input_control(54, input),
+                (2, "text_init") => {
                     // Scripts only re-run text_init as part of a full UI
                     // re-init (boot, return to title). Drop buttons left
                     // behind by abandoned screens before they rebuild.
@@ -5321,261 +5786,262 @@ impl ScriptRuntime {
                     self.clear_all_buttons(sprites);
                     return self.dispatch_text_stub(0, assets, nls, resource_manager, audio);
                 }
-                "text_set_icon" => {
+                (2, "text_set_icon") => {
                     return self.dispatch_text_stub(1, assets, nls, resource_manager, audio)
                 }
-                "text" => return self.dispatch_text_stub(2, assets, nls, resource_manager, audio),
-                "text_hide" => {
+                (2, "text") => return self.dispatch_text_stub(2, assets, nls, resource_manager, audio),
+                (2, "text_hide") => {
                     return self.dispatch_text_stub(3, assets, nls, resource_manager, audio)
                 }
-                "text_show" => {
+                (2, "text_show") => {
                     return self.dispatch_text_stub(4, assets, nls, resource_manager, audio)
                 }
-                "text_set_btn" => {
+                (2, "text_set_btn") => {
                     return self.dispatch_text_stub(5, assets, nls, resource_manager, audio)
                 }
-                "text_uninit" => {
+                (2, "text_uninit") => {
                     return self.dispatch_text_stub(6, assets, nls, resource_manager, audio)
                 }
-                "text_set_rect_invalid_param" => {
+                (2, "text_set_rect_invalid_param") => {
                     return self.dispatch_text_stub(7, assets, nls, resource_manager, audio)
                 }
-                "text_clear" => {
+                (2, "text_clear") => {
                     return self.dispatch_text_stub(8, assets, nls, resource_manager, audio)
                 }
-                "text_get_time" => {
+                (2, "text_get_time") => {
                     return self.dispatch_text_stub(10, assets, nls, resource_manager, audio)
                 }
-                "text_window_set_alpha" => {
+                (2, "text_window_set_alpha") => {
                     return self.dispatch_text_stub(11, assets, nls, resource_manager, audio)
                 }
-                "text_voice_play" => {
+                (2, "text_voice_play") => {
                     return self.dispatch_text_stub(12, assets, nls, resource_manager, audio)
                 }
-                "text_set_icon_animation_time" => {
+                (2, "text_set_icon_animation_time") => {
                     return self.dispatch_text_stub(14, assets, nls, resource_manager, audio)
                 }
-                "text_w" => {
+                (2, "text_w") => {
                     return self.dispatch_text_stub(15, assets, nls, resource_manager, audio)
                 }
-                "text_a" => {
+                (2, "text_a") => {
                     return self.dispatch_text_stub(16, assets, nls, resource_manager, audio)
                 }
-                "text_wa" => {
+                (2, "text_wa") => {
                     return self.dispatch_text_stub(17, assets, nls, resource_manager, audio)
                 }
-                "text_n" => {
+                (2, "text_n") => {
                     return self.dispatch_text_stub(18, assets, nls, resource_manager, audio)
                 }
-                "text_cat" => {
+                (2, "text_cat") => {
                     return self.dispatch_text_stub(19, assets, nls, resource_manager, audio)
                 }
-                "set_history" => {
+                (2, "set_history") => {
                     return self.dispatch_text_stub(20, assets, nls, resource_manager, audio)
                 }
-                "is_text_visible" => {
+                (2, "is_text_visible") => {
                     return self.dispatch_text_stub(21, assets, nls, resource_manager, audio)
                 }
-                "text_set_base" => {
+                (2, "text_set_base") => {
                     return self.dispatch_text_stub(22, assets, nls, resource_manager, audio)
                 }
-                "enable_voice_cut" => {
+                (2, "enable_voice_cut") => {
                     return self.dispatch_text_stub(23, assets, nls, resource_manager, audio)
                 }
-                "is_voice_cut" => {
+                (2, "is_voice_cut") => {
                     return self.dispatch_text_stub(24, assets, nls, resource_manager, audio)
                 }
-                "texttimecheckset" => {
+                (2, "texttimecheckset") => {
                     return self.dispatch_text_stub(25, assets, nls, resource_manager, audio)
                 }
-                "text_set_color" => {
+                (2, "text_set_color") => {
                     return self.dispatch_text_stub(28, assets, nls, resource_manager, audio)
                 }
-                "textredraw" => {
+                (2, "textredraw") => {
                     return self.dispatch_text_stub(29, assets, nls, resource_manager, audio)
                 }
-                "set_text_mode" => {
+                (2, "set_text_mode") => {
                     return self.dispatch_text_stub(30, assets, nls, resource_manager, audio)
                 }
-                "text_init_visualnovelmode" => {
+                (2, "text_init_visualnovelmode") => {
                     return self.dispatch_text_stub(31, assets, nls, resource_manager, audio)
                 }
-                "text_set_icon_mode" => {
+                (2, "text_set_icon_mode") => {
                     return self.dispatch_text_stub(32, assets, nls, resource_manager, audio)
                 }
-                "text_vn_br" => {
+                (2, "text_vn_br") => {
                     return self.dispatch_text_stub(33, assets, nls, resource_manager, audio)
                 }
-                "voice_set_volume" => {
+                (2, "voice_set_volume") => {
                     return self.dispatch_text_stub(50, assets, nls, resource_manager, audio)
                 }
-                "voice_get_volume" => {
+                (2, "voice_get_volume") => {
                     return self.dispatch_text_stub(51, assets, nls, resource_manager, audio)
                 }
-                "voice_enable" => {
+                (2, "voice_enable") => {
                     return self.dispatch_text_stub(53, assets, nls, resource_manager, audio)
                 }
-                "is_voice_enable" => {
+                (2, "is_voice_enable") => {
                     return self.dispatch_text_stub(54, assets, nls, resource_manager, audio)
                 }
-                "bgv_enable" => {
+                (2, "bgv_enable") => {
                     return self.dispatch_text_stub(58, assets, nls, resource_manager, audio)
                 }
-                "get_voice_ex_volume" => {
+                (2, "get_voice_ex_volume") => {
                     return self.dispatch_text_stub(59, assets, nls, resource_manager, audio)
                 }
-                "set_voice_ex_volume" => {
+                (2, "set_voice_ex_volume") => {
                     return self.dispatch_text_stub(60, assets, nls, resource_manager, audio)
                 }
-                "voice_check_enable" => {
+                (2, "voice_check_enable") => {
                     return self.dispatch_text_stub(61, assets, nls, resource_manager, audio)
                 }
-                "voice_autopan_initialize" => {
+                (2, "voice_autopan_initialize") => {
                     return self.dispatch_text_stub(62, assets, nls, resource_manager, audio)
                 }
-                "voice_autopan_enable" => {
+                (2, "voice_autopan_enable") => {
                     return self.dispatch_text_stub(63, assets, nls, resource_manager, audio)
                 }
-                "set_voice_autopan_size_over" => {
+                (2, "set_voice_autopan_size_over") => {
                     return self.dispatch_text_stub(64, assets, nls, resource_manager, audio)
                 }
-                "is_voice_autopan_enable" => {
+                (2, "is_voice_autopan_enable") => {
                     return self.dispatch_text_stub(65, assets, nls, resource_manager, audio)
                 }
-                "bgv_mute" => {
+                (2, "bgv_mute") => {
                     return self.dispatch_text_stub(68, assets, nls, resource_manager, audio)
                 }
-                "set_bgv_volume" => {
+                (2, "set_bgv_volume") => {
                     return self.dispatch_text_stub(69, assets, nls, resource_manager, audio)
                 }
-                "get_bgv_volume" => {
+                (2, "get_bgv_volume") => {
                     return self.dispatch_text_stub(70, assets, nls, resource_manager, audio)
                 }
-                "set_bgv_auto_volume" => {
+                (2, "set_bgv_auto_volume") => {
                     return self.dispatch_text_stub(71, assets, nls, resource_manager, audio)
                 }
-                "voice_mute" => {
+                (2, "voice_mute") => {
                     return self.dispatch_text_stub(72, assets, nls, resource_manager, audio)
                 }
-                "wait" => return self.dispatch_wait_ext(0),
-                "wait_click" => return self.dispatch_wait_ext(1),
-                "wait_sync_begin" => return self.dispatch_wait_ext(2),
-                "wait_sync_release" => return self.dispatch_wait_ext(3),
-                "wait_sync_end" => return self.dispatch_wait_ext(4),
-                "wait_clear" => return self.dispatch_wait_ext(6),
-                "wait_click_no_anim" => return self.dispatch_wait_ext(7),
-                "wait_sync_get_time" => return self.dispatch_wait_ext(8),
-                "wait_time_push" => return self.dispatch_wait_ext(9),
-                "wait_time_pop" => return self.dispatch_wait_ext(10),
-                "set_font_size" => return self.dispatch_font_system_stub(27, input),
-                "get_font_size" => return self.dispatch_font_system_stub(28, input),
-                "get_font_type" => return self.dispatch_font_system_stub(29, input),
-                "set_font_effect" => return self.dispatch_font_system_stub(30, input),
-                "get_font_effect" => return self.dispatch_font_system_stub(31, input),
-                "set_font_color" => return self.dispatch_font_system_stub(19, input),
-                "get_font_color" => return self.dispatch_font_system_stub(55, input),
-                "input_clear" => return self.dispatch_font_system_stub(35, input),
-                "change_window_size" => return self.dispatch_font_system_stub(36, input),
-                "change_aspect_mode" => return self.dispatch_font_system_stub(37, input),
-                "get_aspect_mode" => return self.dispatch_font_system_stub(40, input),
-                "enable_window_change" => return self.dispatch_font_system_stub(46, input),
-                "is_enable_window_change" => return self.dispatch_font_system_stub(47, input),
-                "history_skip" => return self.dispatch_font_system_stub(57, input),
-                "save" => {
+                (7, "wait") => return self.dispatch_wait_ext(0),
+                (7, "wait_click") => return self.dispatch_wait_ext(1),
+                (7, "wait_sync_begin") => return self.dispatch_wait_ext(2),
+                (7, "wait_sync_release") => return self.dispatch_wait_ext(3),
+                (7, "wait_sync_end") => return self.dispatch_wait_ext(4),
+                (7, "wait_clear") => return self.dispatch_wait_ext(6),
+                (7, "wait_click_no_anim") => return self.dispatch_wait_ext(7),
+                (7, "wait_sync_get_time") => return self.dispatch_wait_ext(8),
+                (7, "wait_time_push") => return self.dispatch_wait_ext(9),
+                (7, "wait_time_pop") => return self.dispatch_wait_ext(10),
+                (9, "set_font_size") => return self.dispatch_font_system_stub(27, Some(assets), Some(point_table), input),
+                (9, "get_font_size") => return self.dispatch_font_system_stub(28, Some(assets), Some(point_table), input),
+                (9, "get_font_type") => return self.dispatch_font_system_stub(29, Some(assets), Some(point_table), input),
+                (9, "set_font_effect") => return self.dispatch_font_system_stub(30, Some(assets), Some(point_table), input),
+                (9, "get_font_effect") => return self.dispatch_font_system_stub(31, Some(assets), Some(point_table), input),
+                (9, "set_font_color") => return self.dispatch_font_system_stub(19, Some(assets), Some(point_table), input),
+                (9, "get_font_color") => return self.dispatch_font_system_stub(55, Some(assets), Some(point_table), input),
+                (9, "change_window_size") => return self.dispatch_font_system_stub(36, Some(assets), Some(point_table), input),
+                (9, "change_aspect_mode") => return self.dispatch_font_system_stub(37, Some(assets), Some(point_table), input),
+                (9, "get_aspect_mode") => return self.dispatch_font_system_stub(40, Some(assets), Some(point_table), input),
+                (9, "enable_window_change") => return self.dispatch_font_system_stub(46, Some(assets), Some(point_table), input),
+                (9, "is_enable_window_change") => return self.dispatch_font_system_stub(47, Some(assets), Some(point_table), input),
+                (9, "history_skip") => return self.dispatch_font_system_stub(57, Some(assets), Some(point_table), input),
+                (10, "save") => {
                     return self.dispatch_save_stub(0, assets, nls, resource_manager, sprites)
                 }
-                "load" => {
+                (10, "load") => {
                     return self.dispatch_save_stub(1, assets, nls, resource_manager, sprites)
                 }
-                "save_set_title" => {
+                (10, "save_set_title") => {
                     return self.dispatch_save_stub(2, assets, nls, resource_manager, sprites);
                 }
-                "save_data" => {
+                (10, "save_data") => {
                     return self.dispatch_save_stub(3, assets, nls, resource_manager, sprites);
                 }
-                "save_set_thumbnail_size" => {
+                (10, "save_set_thumbnail_size") => {
                     return self.dispatch_save_stub(4, assets, nls, resource_manager, sprites);
                 }
-                "save_set_font_size" => {
+                (10, "save_set_font_size") => {
                     return self.dispatch_save_stub(7, assets, nls, resource_manager, sprites);
                 }
-                "is_save" => {
+                (10, "is_save") => {
                     return self.dispatch_save_stub(9, assets, nls, resource_manager, sprites);
                 }
-                "savepoint" => {
+                (10, "savepoint") => {
                     return self.dispatch_save_stub(11, assets, nls, resource_manager, sprites);
                 }
-                "savetimedraw" => {
+                (10, "savetimedraw") => {
                     return self.dispatch_save_stub(13, assets, nls, resource_manager, sprites);
                 }
-                "save_set_text_rect" => {
+                (10, "save_set_text_rect") => {
                     return self.dispatch_save_stub(15, assets, nls, resource_manager, sprites);
                 }
-                "get_new_savefile" => {
+                (10, "get_new_savefile") => {
                     return self.dispatch_save_stub(17, assets, nls, resource_manager, sprites);
                 }
-                "save_set_font_type" => {
+                (10, "save_set_font_type") => {
                     return self.dispatch_save_stub(23, assets, nls, resource_manager, sprites);
                 }
-                "set_load_after_process" => {
+                (10, "set_load_after_process") => {
                     return self.dispatch_save_stub(24, assets, nls, resource_manager, sprites);
                 }
-                "savesystemdata" => {
+                (10, "savesystemdata") => {
                     return self.dispatch_save_stub(25, assets, nls, resource_manager, sprites);
                 }
-                "save_set_font_effect" => {
+                (10, "save_set_font_effect") => {
                     return self.dispatch_save_stub(26, assets, nls, resource_manager, sprites);
                 }
-                "save_set_font_color_0x_0x" => {
+                (10, "save_set_font_color_0x_0x") => {
                     return self.dispatch_save_stub(27, assets, nls, resource_manager, sprites);
                 }
-                "save_lock_not_open_savefileno" => {
+                (10, "save_lock_not_open_savefileno") => {
                     return self.dispatch_save_stub(32, assets, nls, resource_manager, sprites);
                 }
-                "is_save_lock" => {
+                (10, "is_save_lock") => {
                     return self.dispatch_save_stub(33, assets, nls, resource_manager, sprites);
                 }
-                "is_prev_data" => {
+                (10, "is_prev_data") => {
                     return self.dispatch_save_stub(34, assets, nls, resource_manager, sprites);
                 }
-                "save_point_clear" => {
+                (10, "save_point_clear") => {
                     return self.dispatch_save_stub(35, assets, nls, resource_manager, sprites);
                 }
-                "save_point_lock" => {
+                (10, "save_point_lock") => {
                     return self.dispatch_save_stub(36, assets, nls, resource_manager, sprites);
                 }
-                "system_btn_set" if category == 12 => return self.dispatch_system_button_stub(0),
-                "system_btn_release" if category == 12 => {
-                    return self.dispatch_system_button_stub(1)
+                (12, "system_btn_set") => {
+                    return self.dispatch_system_button_stub(0, assets)
                 }
-                "system_btn_enable" if category == 12 => {
-                    return self.dispatch_system_button_stub(2)
+                (12, "system_btn_release") => {
+                    return self.dispatch_system_button_stub(1, assets)
                 }
-                "history_init_0x_0x" => {
+                (12, "system_btn_enable") => {
+                    return self.dispatch_system_button_stub(2, assets)
+                }
+                (14, "history_init_0x_0x") => {
                     return self.dispatch_history_stub(0, assets, nls, resource_manager, audio, input)
                 }
-                "historybegin_lpbyte_ptagdata_sztext" => {
+                (14, "historybegin_lpbyte_ptagdata_sztext") => {
                     return self.dispatch_history_stub(1, assets, nls, resource_manager, audio, input)
                 }
-                "history_end" => {
+                (14, "history_end") => {
                     return self.dispatch_history_stub(2, assets, nls, resource_manager, audio, input)
                 }
-                "history_get_height" => {
+                (14, "history_get_height") => {
                     return self.dispatch_history_stub(5, assets, nls, resource_manager, audio, input)
                 }
-                "history_set_rect" => {
+                (14, "history_set_rect") => {
                     return self.dispatch_history_stub(10, assets, nls, resource_manager, audio, input)
                 }
-                "history_clear" => {
+                (14, "history_clear") => {
                     return self.dispatch_history_stub(11, assets, nls, resource_manager, audio, input)
                 }
-                "history_set" => {
+                (14, "history_set") => {
                     return self.dispatch_history_stub(12, assets, nls, resource_manager, audio, input)
                 }
-                "history_get_text" => {
+                (14, "history_get_text") => {
                     return self.dispatch_history_stub(20, assets, nls, resource_manager, audio, input)
                 }
-                "movie_play" => {
+                (11, "movie_play") => {
                     return self.ext_movie_play(
                         assets,
                         nls,
@@ -5584,7 +6050,7 @@ impl ScriptRuntime {
                         audio,
                     );
                 }
-                "msp_set_loop_sp_ep" => {
+                (11, "msp_set_loop_sp_ep") => {
                     return self.ext_msp_set_loop_sp_ep(
                         assets,
                         nls,
@@ -5593,21 +6059,21 @@ impl ScriptRuntime {
                         task_system,
                     );
                 }
-                "msp_cls" => return self.ext_msp_cls(sprites, task_system),
-                "msp_wait" => return self.ext_msp_wait(assets.extended_softpal),
-                "msp_lock" => return self.ext_msp_lock(),
-                "msp_unlock" => return self.ext_msp_unlock(),
-                "msp_play" => return self.ext_msp_play(),
-                "msp_stop" => return self.ext_msp_stop(),
-                "create_thread" => return self.dispatch_thread_stub(0, point_table),
-                "exit_thread" => return self.dispatch_thread_stub(1, point_table),
-                "get_thread" => return self.dispatch_thread_stub(3, point_table),
-                "create_message" => return self.dispatch_message_stub(0, point_table),
-                "get_message" => return self.dispatch_message_stub(1, point_table),
-                "get_message_param" => return self.dispatch_message_stub(2, point_table),
-                "run_no_wait" => return self.dispatch_run_ext(1),
-                "run_stack" => return self.dispatch_run_ext(2),
-                "random" => return self.dispatch_random_ext(0),
+                (11, "msp_cls") => return self.ext_msp_cls(sprites, task_system),
+                (11, "msp_wait") => return self.ext_msp_wait(assets.extended_softpal),
+                (11, "msp_lock") => return self.ext_msp_lock(),
+                (11, "msp_unlock") => return self.ext_msp_unlock(),
+                (11, "msp_play") => return self.ext_msp_play(),
+                (11, "msp_stop") => return self.ext_msp_stop(),
+                (21, "create_thread") => return self.dispatch_thread_stub(0, point_table),
+                (21, "exit_thread") => return self.dispatch_thread_stub(1, point_table),
+                (21, "get_thread") => return self.dispatch_thread_stub(3, point_table),
+                (23, "create_message") => return self.dispatch_message_stub(0, point_table),
+                (23, "get_message") => return self.dispatch_message_stub(1, point_table),
+                (23, "get_message_param") => return self.dispatch_message_stub(2, point_table),
+                (22, "run_no_wait") => return self.dispatch_run_ext(1),
+                (22, "run_stack") => return self.dispatch_run_ext(2),
+                (20, "random") => return self.dispatch_random_ext(0),
                 _ => {}
             }
         }
@@ -5619,9 +6085,20 @@ impl ScriptRuntime {
             }
             4 => self.dispatch_bgm_ext(index, assets, nls, resource_manager, audio),
             5 => self.dispatch_se_ext(index, assets, nls, resource_manager, audio),
+            11 => match index {
+                0 => self.ext_movie_play(assets, nls, resource_manager, sprites, audio),
+                1 => self.ext_msp_set_loop_sp_ep(assets, nls, resource_manager, sprites, task_system),
+                2 => self.ext_msp_cls(sprites, task_system),
+                3 => self.ext_msp_wait(assets.extended_softpal),
+                4 => self.ext_msp_lock(),
+                5 => self.ext_msp_unlock(),
+                6 => self.ext_msp_play(),
+                7 => self.ext_msp_stop(),
+                _ => ExtCallOutcome::Skip,
+            },
             18 => match index {
                 1 => self.ext_app_exec(assets, nls),
-                3 => self.ext_string_not_equal(assets, nls),
+                3 => self.ext_string_contains(assets, nls),
                 4 => self.ext_string_append(assets, nls),
                 5 => self.ext_str_get_char_or_int(assets, nls),
                 6 => self.ext_string_alloc(),
@@ -5629,12 +6106,13 @@ impl ScriptRuntime {
                 8 => self.ext_file_exist(assets, nls, resource_manager),
                 9 => self.ext_wsprint_compat(assets, nls),
                 10 => self.ext_check_disc(assets, nls),
-                12 => self.ext_string_length(assets, nls),
+                12 => self.ext_is_access_or_strlen(assets, nls),
                 13 => self.ext_process_checkpoint_set(),
                 14 => self.ext_update_access(assets, nls),
                 15 => self.ext_system_task_value(),
                 17 => self.ext_native_product_value(assets),
                 18 => self.ext_string_replace(assets, nls),
+                19 => ExtCallOutcome::Value((self.pal_time_ms / 10) as i32),
                 21 => self.ext_strlenf(assets, nls),
                 28 => self.ext_attach_work_process(),
                 29 => self.ext_detach_work_process(),
@@ -5648,19 +6126,45 @@ impl ScriptRuntime {
                 37 => self.ext_get_private_profile_int(assets, nls, resource_manager),
                 38 => self.ext_write_private_profile_int(assets, nls, resource_manager),
                 39 => self.ext_write_private_profile_string(assets, nls, resource_manager),
-                40 => self.ext_access_clear(),
+                40 => self.ext_access_clear(assets, nls),
+                50 => self.ext_get_save_folder(),
+                57 => self.ext_string_cut(assets, nls),
+                59 => self.ext_string_cat(assets, nls),
+                60..=73 => self.dispatch_favorites_ext(index, assets, nls, resource_manager.as_deref()),
+                82..=87 => self.dispatch_tips_csv_ext(index, assets, nls, resource_manager),
+                107 => self.ext_dynamic_strlen(assets, nls),
+                109 => self.ext_string_icmp(assets, nls),
+                113..=115 => {
+                    // Some PAL 284 builds bind 18:114 to the 3-arg `run(effect, arg1, arg2)`
+                    // handler (`mekuiro.exe 0x41FF20`), while PAL 284/300 scripts use
+                    // 18:113..=115 as 1-arg log-file helpers (`create_file`, `set_file_name`,
+                    // `append_file`). Dispatch by script arity.
+                    if index == 114 && assets.script_arity(18, 114) == Some(3) {
+                        self.dispatch_run_ext(0)
+                    } else {
+                        let arity = assets
+                            .script_arity(18, index)
+                            .filter(|&count| count <= 1)
+                            .unwrap_or(1);
+                        if self.pop_ext_args(arity).len() != arity {
+                            ExtCallOutcome::Block
+                        } else {
+                            ExtCallOutcome::Value(1)
+                        }
+                    }
+                }
+                119 => self.ext_string_substr_bytes(assets, nls),
                 // Later SoftPAL scripts use this zero-argument clock query in
                 // their own elapsed-time loops. Return the same PAL clock that
                 // drives wait_sync and renderer effects.
-                119 if assets.registered_softpal => self.ext_string_substr_bytes(assets, nls),
                 121 => ExtCallOutcome::Value(self.pal_time_ms as i32),
                 _ => ExtCallOutcome::Skip,
             },
             7 => self.dispatch_wait_ext(index),
             8 => self.dispatch_button_ext(index, assets, nls, resource_manager, sprites, input, audio),
-            9 => self.dispatch_font_system_stub(index, input),
+            9 => self.dispatch_font_system_stub(index, Some(assets), Some(point_table), input),
             10 => self.dispatch_save_stub(index, assets, nls, resource_manager, sprites),
-            12 => self.dispatch_system_button_stub(index),
+            12 => self.dispatch_system_button_stub(index, assets),
             14 => self.dispatch_history_stub(index, assets, nls, resource_manager, audio, input),
             6 => self.dispatch_select_ext(index, assets, nls, resource_manager, sprites, input),
             15 => self.dispatch_misc_system_stub(index, assets.extended_softpal),
@@ -5669,7 +6173,7 @@ impl ScriptRuntime {
             22 => self.dispatch_run_ext(index),
             17 => {
                 self.action_state.extended = assets.extended_softpal;
-                self.dispatch_action(index, sprites)
+                self.dispatch_action_with_arity(index, assets.script_arity(17, index), sprites)
             }
             20 => self.dispatch_random_ext(index),
             23 => self.dispatch_message_stub(index, point_table),
@@ -5876,6 +6380,8 @@ impl ScriptRuntime {
     fn dispatch_font_system_stub(
         &mut self,
         index: u16,
+        assets: Option<&CoreAssets>,
+        point_table: Option<&PointTable>,
         input: Option<&PalInputState>,
     ) -> ExtCallOutcome {
         match index {
@@ -6017,26 +6523,41 @@ impl ScriptRuntime {
             }
             23 => {
                 // Game.exe sub_437CD0: list_stack_push_point. Native resolves a
-                // point to a process-relative address and PalListPushes it.
-                // Store the point id and bridge the menu continuation into the
-                // existing pending jump path until the full PalList scheduler is
-                // byte-for-byte modeled.
+                // point to a script address and pushes it directly onto the VM
+                // return/call list (ctx+804228) so a subsequent `ret` transfers
+                // control there.
                 let args = self.pop_ext_args(1);
                 let point_id = args.first().copied().unwrap_or(0);
                 if point_id > 0 {
-                    self.list_point_stack.push(point_id as u32);
-                    self.pending_jump_point = Some(point_id as u32);
-                    log::debug!(
-                        "[trace-system] list_stack_push_point point[{point_id}] depth={} mode={}",
-                        self.list_point_stack.len(),
-                        self.menu_transition_mode,
-                    );
+                    if let Some(point_table) = point_table {
+                        match point_table.resolve_target_pc(point_id as u32) {
+                            Ok(Some(target_pc)) => {
+                                self.call_stack.push(target_pc);
+                                log::debug!(
+                                    "[trace-system] list_stack_push_point point[{point_id}] -> 0x{target_pc:08X} depth={} mode={}",
+                                    self.call_stack.len(),
+                                    self.menu_transition_mode,
+                                );
+                            }
+                            Ok(None) => {
+                                log::warn!(
+                                    "[trace-system] list_stack_push_point point[{point_id}] resolved to no-op target"
+                                );
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "[trace-system] list_stack_push_point point[{point_id}] resolve failed: {err}"
+                                );
+                            }
+                        }
+                    }
                 }
                 ExtCallOutcome::Value(1)
             }
             24 => {
                 // Game.exe sub_437C00: list_stack_pop_count. Native pops one
-                // count/control value, then removes one or more PalList entries.
+                // count/control value, then removes that many return addresses
+                // from the VM call list (ctx+804228). Zero pops one entry.
                 let args = self.pop_ext_args(1);
                 let count_mode = args.first().copied().unwrap_or(0);
                 self.menu_transition_mode = count_mode;
@@ -6046,13 +6567,15 @@ impl ScriptRuntime {
                     count_mode as usize
                 };
                 for _ in 0..pop_count {
-                    if self.list_point_stack.pop().is_none() {
+                    if self.call_stack.pop().is_none() {
                         break;
                     }
                 }
+                let depth = self.call_stack.len();
+                self.modal_wait_suspensions
+                    .retain(|susp| susp.call_depth <= depth);
                 log::debug!(
-                    "[trace-system] list_stack_pop_count count_mode={count_mode} depth={}",
-                    self.list_point_stack.len()
+                    "[trace-system] list_stack_pop_count count_mode={count_mode} depth={depth}",
                 );
                 ExtCallOutcome::Value(1)
             }
@@ -6071,10 +6594,10 @@ impl ScriptRuntime {
             }
             53 => {
                 // Game.exe sub_437BC0: list_stack_get_count. Native returns
-                // PalListGetDataCount(ctx+804228, 2); scripts use it to unwind
-                // overlay/menu continuations back to a saved depth.
+                // PalListGetDataCount(ctx+804228, 2) (the VM call-stack depth);
+                // scripts compare against a saved depth and unwind with 9:24.
                 self.pop_ext_args(0);
-                let depth = self.list_point_stack.len() as i32;
+                let depth = self.call_stack.len() as i32;
                 log::debug!("[trace-system] list_stack_get_count depth={depth}");
                 ExtCallOutcome::Value(depth)
             }
@@ -6127,24 +6650,14 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(1)
             }
             18 => self.dispatch_input_control(18, None),
-            11 | 15 => {
-                self.pop_ext_args(1);
+            11 => {
+                // Native category 9 index 11 (`PalEffectEnableIs`) consumes no
+                // VM stack arguments and returns whether effects are enabled.
+                self.pop_ext_args(0);
                 ExtCallOutcome::Value(1)
             }
-            12 => {
-                // Game category 9 index 12 (`sub_438770`) pops Mem.dat
-                // destinations for mouse x/y and writes each destination when
-                // it is not -1.
-                let args = self.pop_ext_args(2);
-                if args.len() < 2 {
-                    return ExtCallOutcome::Block;
-                }
-                if args[0] >= 0 {
-                    self.write_mem_dat_word(args[0] as usize, 0);
-                }
-                if args[1] >= 0 {
-                    self.write_mem_dat_word(args[1] as usize, 0);
-                }
+            15 => {
+                self.pop_ext_args(1);
                 ExtCallOutcome::Value(1)
             }
             14 => {
@@ -6236,7 +6749,23 @@ impl ScriptRuntime {
                 self.pop_ext_args(2);
                 ExtCallOutcome::Value(1)
             }
-            42 | 43 => {
+            42 => {
+                // Native category 9 index 42 (`PalWindowGetPos`) pops two
+                // temp_mem destination indices (dst_x, dst_y) and writes the
+                // window origin to each slot when != -1.
+                let args = self.pop_ext_args(2);
+                if args.len() != 2 {
+                    return ExtCallOutcome::Block;
+                }
+                if args[0] >= 0 {
+                    self.write_temp_mem_absolute(args[0], 0);
+                }
+                if args[1] >= 0 {
+                    self.write_temp_mem_absolute(args[1], 0);
+                }
+                ExtCallOutcome::Value(1)
+            }
+            43 => {
                 self.pop_ext_args(1);
                 ExtCallOutcome::Value(0)
             }
@@ -6260,8 +6789,14 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(self.system_state.window_change_enabled())
             }
             48 => {
-                self.pop_ext_args(1);
-                self.system_state.set_cursor_null(true);
+                // Native category 9 index 48 (`PalSetCursor`) pops three VM
+                // arguments: cursor resource id (or 0x0FFF_FFFF to restore the
+                // default system cursor), hotspot x, and hotspot y.
+                let args = self.pop_ext_args(3);
+                if args.len() != 3 {
+                    return ExtCallOutcome::Block;
+                }
+                self.system_state.set_cursor_null(args[0] == 0x0FFF_FFFF);
                 ExtCallOutcome::Value(1)
             }
             49 => {
@@ -6289,9 +6824,13 @@ impl ScriptRuntime {
                 );
                 ExtCallOutcome::Value(1)
             }
-            57 | 60 => {
-                self.pop_ext_args(1);
-                ExtCallOutcome::Value(1)
+            57 => {
+                let args = self.pop_ext_args(1);
+                let Some(&target) = args.first() else {
+                    return ExtCallOutcome::Block;
+                };
+                self.history_navigation.target = Some(target as u32);
+                ExtCallOutcome::Continue
             }
             52 => {
                 // Game category 9 index 52 (`cancel_scene_skip`, koikake.exe
@@ -6306,8 +6845,34 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(1)
             }
             55 => {
+                // Native `get_font_color(which)` (`koikoro.exe 0x435740`,
+                // `yureaka_cn.exe 0x442750`) pops one selector: `0` returns the
+                // primary color and non-zero returns the outline/effect color.
+                let arity = assets
+                    .and_then(|a| a.script_arity(9, 55))
+                    .filter(|&count| count <= 1)
+                    .unwrap_or(1);
+                let args = self.pop_ext_args(arity);
+                let (primary, outline) = self.font_state.color();
+                let which = args.first().copied().unwrap_or(0);
+                ExtCallOutcome::Value(if which == 0 { primary } else { outline } as i32)
+            }
+            58 => {
+                // Native `cancel_history_skip` (`mekuiro.exe 0x432B60`): pops 0,
+                // cancels an active history replay skip target.
                 self.pop_ext_args(0);
-                ExtCallOutcome::Value(self.font_state.color().0 as i32)
+                if self.history_navigation.target.take().is_some() {
+                    self.last_skip_state = 0;
+                    self.text_skip_enabled = false;
+                    self.scene_skip_active = false;
+                }
+                ExtCallOutcome::Value(1)
+            }
+            59 => {
+                // Native `is_history_skip` (`mekuiro.exe 0x432B40`): pops 0,
+                // returns non-zero while a history replay target is active.
+                self.pop_ext_args(0);
+                ExtCallOutcome::Value(i32::from(self.history_navigation.target.is_some()))
             }
             _ => ExtCallOutcome::Skip,
         }
@@ -6332,15 +6897,34 @@ impl ScriptRuntime {
     ) -> ExtCallOutcome {
         match index {
             0 => {
-                let args = self.pop_ext_args(8);
-                let ordered = ext_args_source_order::<8>(&args);
+                let arity = assets
+                    .script_arity(2, 0)
+                    .filter(|&count| matches!(count, 8 | 9))
+                    .unwrap_or(8);
+                let args = self.pop_ext_args(arity);
+                // Older 9-arg text_init inserts a text color word right after
+                // mode in source order (`[mode, color, x, y, w, h, ..., size]`,
+                // so in popped order `args[7]` is color and `args[8]` is mode).
+                let ordered = if args.len() == 9 {
+                    [
+                        args[8], args[6], args[5], args[4], args[3], args[2], args[1], args[0],
+                    ]
+                } else {
+                    ext_args_source_order::<8>(&args[..args.len().min(8)])
+                };
                 self.text_state.initialized = true;
-                self.text_state.visible = true;
+                // Native text_init initializes the text context hidden (ctx[1046] = 0)
+                // until a text command or text_show reveals the ADV window and face layers.
+                self.text_state.visible = false;
                 self.text_state.mode = ordered[0];
                 self.text_state.init_args = ordered;
                 self.font_state.set_font_size(ordered[7].max(1) as u16);
                 let (text_color, effect_color) = self.font_state.color();
-                self.text_state.text_color = text_color;
+                self.text_state.text_color = if args.len() == 9 {
+                    (args[7] as u32) | 0xFF00_0000
+                } else {
+                    text_color
+                };
                 self.text_state.text_effect_color = effect_color;
                 self.text_state.last_event_time_ms = self.pal_time_ms;
                 self.text_state.dirty = true;
@@ -6418,6 +7002,7 @@ impl ScriptRuntime {
                 let wait_sprite = self.text_state.wait_sprite;
                 let text_color = self.text_state.text_color;
                 let text_effect_color = self.text_state.text_effect_color;
+                let speaker_colors = std::mem::take(&mut self.text_state.speaker_colors);
                 self.text_state = TextSubsystemState {
                     sprite,
                     name_sprite,
@@ -6425,6 +7010,7 @@ impl ScriptRuntime {
                     wait_sprite,
                     text_color,
                     text_effect_color,
+                    speaker_colors,
                     dirty: true,
                     ..TextSubsystemState::default()
                 };
@@ -6514,8 +7100,21 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(1)
             }
             15 | 16 | 17 => {
-                let args = self.pop_ext_args(4);
-                let ordered = ext_args_source_order::<4>(&args);
+                let arity = if index == 15 {
+                    4
+                } else {
+                    assets
+                        .script_arity(2, index)
+                        .filter(|&count| matches!(count, 3 | 4))
+                        .unwrap_or(4)
+                };
+                let args = self.pop_ext_args(arity);
+                let ordered = if arity == 3 {
+                    let src = ext_args_source_order::<3>(&args);
+                    [0, src[0], src[1], src[2]]
+                } else {
+                    ext_args_source_order::<4>(&args)
+                };
                 self.text_state.last_text_args = ordered;
                 self.text_state.last_text_value = ordered[1];
                 self.text_state.last_event_time_ms = self.pal_time_ms;
@@ -6548,11 +7147,61 @@ impl ScriptRuntime {
                 }
             }
             18 | 19 => {
+                let arity = assets
+                    .script_arity(2, index)
+                    .filter(|&count| matches!(count, 0 | 4))
+                    .unwrap_or(0);
+                if arity == 4 {
+                    let args = self.pop_ext_args(4);
+                    let ordered = ext_args_source_order::<4>(&args);
+                    self.text_state.last_text_args = ordered;
+                    self.text_state.last_text_value = ordered[1];
+                    self.text_state.last_event_time_ms = self.pal_time_ms;
+                    self.text_state.reveal_start_ms = self.pal_time_ms;
+                    self.text_state.reveal_duration_ms =
+                        self.text_reveal_duration_ms(ordered[1], ordered[0], assets, nls);
+                    self.text_state.reveal_enabled = self.text_state.reveal_duration_ms > 0;
+                    self.text_state.show_wait_mark = false;
+                    self.text_state.visible = true;
+                    self.text_state.dirty = true;
+                    // Native `text_n` (2:18) and `text_cat` (2:19) do not append
+                    // a new backlog record (scripts record the combined line via
+                    // `set_history` 2:20), and `text_cat` keeps the current voice.
+                    if index == 18 {
+                        self.try_play_text_voice(ordered[3], false, assets, nls, resource_manager, audio);
+                    }
+                    let reveal_ms = self.text_state.reveal_duration_ms;
+                    return ExtCallOutcome::Wait {
+                        value: 1,
+                        request: self
+                            .text_wait_request_after_submit(ordered[1], reveal_ms, assets, nls),
+                    };
+                }
                 self.pop_ext_args(0);
                 self.text_state.last_event_time_ms = self.pal_time_ms;
                 ExtCallOutcome::Value(1)
             }
             20 => {
+                let arity = assets
+                    .script_arity(2, 20)
+                    .filter(|&count| matches!(count, 1 | 3))
+                    .unwrap_or(1);
+                if arity == 3 {
+                    let args = self.pop_ext_args(3);
+                    let src = ext_args_source_order::<3>(&args);
+                    let ordered = [0, src[0], src[1], src[2]];
+                    // Native 3-arg `set_history` (2:20) appends `(text, speaker,
+                    // voice)` directly to the backlog and records the replayable
+                    // voice slot without displaying the ADV textbox, starting
+                    // voice playback, or blocking script execution.
+                    self.push_history_text_record(ordered, assets, nls);
+                    if !matches!(ordered[3], 0 | 0x0FFF_FFFF) {
+                        self.text_state.last_text_args[3] = ordered[3];
+                    }
+                    self.text_state.last_event_time_ms = self.pal_time_ms;
+                    log::debug!("[trace-text] set_history args={ordered:?}");
+                    return ExtCallOutcome::Value(1);
+                }
                 let args = self.pop_ext_args(1);
                 self.text_state.history_enabled = args.first().copied().unwrap_or(1) != 0;
                 ExtCallOutcome::Value(1)
@@ -6581,10 +7230,13 @@ impl ScriptRuntime {
                 // VmExtcall_TextTimeCheckSet @ 0x0043E590 pops
                 // (string_id, x, y, width, height), resolves the string through
                 // sub_44B120, then creates AdvTextTimeCheckTask via sub_43A470.
-                // We currently preserve the script-visible stack/state effects;
-                // the native helper's temporary check sprite is still tracked as
-                // an implementation gap in the shared ExtSig.
-                let args = self.pop_ext_args(5);
+                // Older 2009 builds pass only 3 operands; consume the script's
+                // observed arity so the VM stack stays balanced.
+                let arity = assets
+                    .script_arity(2, 25)
+                    .filter(|&count| matches!(count, 3 | 5))
+                    .unwrap_or(5);
+                let args = self.pop_ext_args(arity);
                 let ordered = ext_args_source_order::<5>(&args);
                 self.text_state.last_event_time_ms = self.pal_time_ms;
                 self.text_state.dirty = true;
@@ -6614,23 +7266,35 @@ impl ScriptRuntime {
             }
             28 => {
                 // VmExtcall_TextSetColor @ 0x0043E2E0 pops
-                // (slot, label_string, text_color, effect_color).  Native stores
-                // this in the PAL text task's 16-entry color table.  The portable
-                // renderer has one active ADV color pair, so keep the current
-                // colors synchronized with the latest entry while preserving all
-                // argument consumption for script/decompiler parity.
+                // (slot, label_string, text_color, effect_color) and writes
+                // into the PAL text task's per-speaker color table without
+                // overwriting the default ADV text color.
                 let args = self.pop_ext_args(4);
-                let ordered = ext_args_source_order::<4>(&args);
-                let color = ordered[2] as u32;
-                let effect_color = ordered[3] as u32;
-                self.text_state.text_color = color;
-                self.text_state.text_effect_color = effect_color;
+                if args.len() < 4 {
+                    return ExtCallOutcome::Block;
+                }
+                let slot = args[0];
+                let label_value = args[1];
+                let color = args[2] as u32;
+                let effect_color = args[3] as u32;
+                let label = self
+                    .resolve_script_string(label_value, assets, nls)
+                    .map(|text| parse_pal_text_directives(&text).0.trim().to_owned())
+                    .unwrap_or_default();
+                if slot == 0 && (label_value == 0x0FFF_FFFF || label.is_empty()) {
+                    self.text_state.text_color = color;
+                    self.text_state.text_effect_color = effect_color;
+                } else if label.is_empty() {
+                    self.text_state.speaker_colors.remove(&slot);
+                } else {
+                    self.text_state
+                        .speaker_colors
+                        .insert(slot, (label.clone(), color, effect_color));
+                }
                 self.text_state.reveal_enabled = false;
                 self.text_state.dirty = true;
                 log::debug!(
-                    "[trace-text] text_set_color slot={} label={} color=0x{color:08X} effect=0x{effect_color:08X}",
-                    ordered[0],
-                    ordered[1]
+                    "[trace-text] text_set_color slot={slot} label={label:?} color=0x{color:08X} effect=0x{effect_color:08X}"
                 );
                 ExtCallOutcome::Value(1)
             }
@@ -6648,7 +7312,7 @@ impl ScriptRuntime {
                 let args = self.pop_ext_args(4);
                 let ordered = ext_args_source_order::<4>(&args);
                 self.text_state.initialized = true;
-                self.text_state.visible = true;
+                self.text_state.visible = false;
                 self.text_state.rect = [ordered[0], ordered[1], ordered[2], ordered[3]];
                 self.text_state.dirty = true;
                 log::debug!("[trace-text] text_init_visualnovelmode args={ordered:?}");
@@ -6664,6 +7328,7 @@ impl ScriptRuntime {
                 self.text_state.last_event_time_ms = self.pal_time_ms;
                 ExtCallOutcome::Value(1)
             }
+            35 => self.ext_get_text(assets, nls),
             36..=46 => self.dispatch_tips_ext(index),
             56 => self.ext_bgv_play(assets, nls, resource_manager, audio),
             57 => self.ext_bgv_stop(audio),
@@ -6677,8 +7342,21 @@ impl ScriptRuntime {
                 let args = self.pop_ext_args(1);
                 let value = args.first().copied().unwrap_or(100);
                 match index {
-                    50 | 60 => self.text_state.voice_volume = value,
-                    71 => self.text_state.bgv_volume = value,
+                    50 | 60 => {
+                        self.text_state.voice_volume = clamp_percent(value);
+                        if let Some(audio) = audio {
+                            let volume = if self.text_state.voice_muted {
+                                PalVolume::MIN
+                            } else {
+                                percent_to_volume(self.text_state.voice_volume)
+                            };
+                            let _ = audio.set_group_volume(PalSoundGroup::GROUP1, volume);
+                        }
+                    }
+                    71 => {
+                        self.text_state.bgv_volume = value;
+                        self.apply_bgv_group_volume(audio);
+                    }
                     _ => {}
                 }
                 ExtCallOutcome::Value(1)
@@ -6711,7 +7389,7 @@ impl ScriptRuntime {
                 self.text_state.voice_autopan_enabled = args.first().copied().unwrap_or(1) != 0;
                 ExtCallOutcome::Value(1)
             }
-            64 => self.dispatch_voice_ext(16, assets, nls, resource_manager, audio),
+            64 => self.dispatch_voice_ext(16, assets, nls, resource_manager, audio, None),
             65 => {
                 self.pop_ext_args(0);
                 ExtCallOutcome::Value(i32::from(self.text_state.voice_autopan_enabled))
@@ -6818,7 +7496,12 @@ impl ScriptRuntime {
             24 => return self.ext_btn_anim_clear(sprites),
             25 => return self.ext_btn_get_offmouse(),
             26 => return self.ext_btn_onmouse_clear(),
+            27 => return self.ext_btn_blt(sprites),
+            28 => return self.ext_btn_link(),
             29 => return self.ext_btn_set_state(sprites),
+            30 => return self.ext_btn_get_link(),
+            31 => return self.ext_btn_set_tips(),
+            32 => return self.ext_btn_get_tips(),
             36 => {
                 let args = self.pop_ext_args(1);
                 let Some(mode) = args.first() else {
@@ -6831,7 +7514,10 @@ impl ScriptRuntime {
             38 if assets.registered_softpal => return self.ext_btn_get_reaction(sprites, input, audio),
             39 if assets.registered_softpal => return self.ext_btn_get_toggle(),
             40 if assets.registered_softpal => return self.ext_btn_get_info(sprites.as_deref()),
-            42..=48 if assets.registered_softpal => return self.dispatch_button_extensions(index, sprites, input),
+            42 if assets.registered_softpal || assets.script_arity(8, 42) == Some(1) => {
+                return self.dispatch_button_extensions(index, sprites, input);
+            }
+            43..=48 if assets.registered_softpal => return self.dispatch_button_extensions(index, sprites, input),
             41 => {
                 // The table-driven button constructor carries the regular
                 // btn_set fields followed by its source rectangle dimensions.
@@ -6946,21 +7632,31 @@ impl ScriptRuntime {
     ) -> ExtCallOutcome {
         match index {
             0 => {
-                let args = self.pop_ext_args(2);
+                let arity = assets
+                    .script_arity(10, 0)
+                    .filter(|&count| matches!(count, 1 | 2))
+                    .unwrap_or(2);
+                let args = self.pop_ext_args(arity);
                 let slot = args.first().copied().unwrap_or(0);
-                let remember = args.get(1).copied().unwrap_or(0);
+                let remember = if arity == 1 {
+                    1
+                } else {
+                    args.get(1).copied().unwrap_or(0)
+                };
                 self.save_state.last_slot = slot;
                 if !self.save_state.armed || self.save_state.checkpoint.is_none() {
                     log::debug!("[trace-save] save slot={slot} skipped, no savepoint");
                     self.save_state.last_result = 1;
                     return ExtCallOutcome::Value(1);
                 }
-                if !(0..1000).contains(&slot) {
+                if !((0..1000).contains(&slot)
+                    || (slot == -1 && self.save_state.continue_enabled))
+                {
                     log::debug!("[trace-save] save rejected slot={slot}");
                     self.save_state.last_result = 1;
                     return ExtCallOutcome::Value(1);
                 }
-                if remember != 0 {
+                if remember != 0 && slot >= 0 {
                     self.save_state.remembered_slot = slot;
                 }
                 let mut snapshot = self
@@ -6982,6 +7678,7 @@ impl ScriptRuntime {
                         snapshot.title_bytes = title.into_bytes();
                     }
                 }
+                self.materialize_pending_thumbnail();
                 if let Some(sprites_ref) = sprites.as_deref() {
                     // The thumbnail was captured when the menu opened
                     // (`thumbnail_renew`), before the menu covered the scene.
@@ -6989,6 +7686,21 @@ impl ScriptRuntime {
                     // fall back to a fresh capture when nothing was stored.
                     if self.save_state.thumbnail_pixels.is_empty() {
                         self.capture_thumbnail(sprites_ref);
+                        self.materialize_pending_thumbnail();
+                    } else if self.save_state.retrom_screenshot.is_none() {
+                        if let Some(scene) = &self.presented_save_scene {
+                            let mut full = crate::scene::rasterize_scene_rgba(scene);
+                            if self.save_state.mosaic_enabled {
+                                full = mosaic_rgba(
+                                    &full,
+                                    scene.logical_width,
+                                    scene.logical_height,
+                                    MOSAIC_FACTOR,
+                                );
+                            }
+                            self.save_state.retrom_screenshot =
+                                Some((scene.logical_width, scene.logical_height, full));
+                        }
                     }
                     snapshot.thumb_width = self.save_state.thumbnail_size[0];
                     snapshot.thumb_height = self.save_state.thumbnail_size[1];
@@ -7022,48 +7734,32 @@ impl ScriptRuntime {
             1 => {
                 let args = self.pop_ext_args(1);
                 let slot = args.first().copied().unwrap_or(0);
-                self.save_state.last_slot = slot;
-                let snapshot = resource_manager
-                    .as_deref_mut()
-                    .and_then(|manager| {
-                        let root = manager.root().to_owned();
-                        read_runtime_save_snapshot_using(&root, slot, Some(manager)).ok()
-                    })
-                    .or_else(|| self.save_state.snapshots.get(&slot).cloned());
-                if let Some(snapshot) = snapshot {
-                    log::debug!(
-                        "[trace-save] load slot={slot} pc=0x{:08X} sprites={}",
-                        snapshot.pc,
-                        snapshot.sprites.len()
-                    );
-                    return self.restore_game_save(snapshot, sprites, assets);
-                }
-                // Exact audited Koikake saves restore native scene records.
-                // Other profiles retain the historical header-only fallback.
-                if let Some(snapshot) = resource_manager
-                    .as_deref_mut()
-                    .and_then(|manager| self.import_original_save_with_resources(manager, slot, assets))
-                {
-                    log::debug!(
-                        "[trace-save] load slot={slot} imported original save, resume pc=0x{:08X}",
-                        snapshot.pc
-                    );
-                    return self.restore_game_save(snapshot, sprites, assets);
-                }
-                let has_file = resource_manager
-                    .as_ref()
-                    .and_then(|manager| {
-                        find_loose_save_file(manager.root(), &original_save_filename(slot))
-                    })
-                    .is_some();
-                self.save_state.last_result = 0;
-                if has_file {
-                    log::warn!(
-                        "[trace-save] load slot={slot} file present but has no resumable snapshot"
-                    );
-                }
-                log::debug!("[trace-save] load slot={slot} file={has_file} snapshot=false");
-                ExtCallOutcome::Value(0)
+                self.load_save_slot(slot, assets, resource_manager, sprites)
+            }
+            18 => {
+                let args = self.pop_ext_args(1);
+                self.save_state.continue_enabled = args.first().copied().unwrap_or(0) != 0;
+                log::debug!(
+                    "[trace-save] autosave_enable enabled={}",
+                    self.save_state.continue_enabled
+                );
+                ExtCallOutcome::Value(1)
+            }
+            19 => {
+                self.pop_ext_args(0);
+                let has_continue = self.save_state.snapshots.contains_key(&-1)
+                    || resource_manager.as_ref().is_some_and(|manager| {
+                        portable_save_path(manager.root(), -1).is_file()
+                            || find_loose_save_file(manager.root(), &original_save_filename(-1))
+                                .is_some()
+                    });
+                self.save_state.last_result = i32::from(has_continue);
+                log::debug!("[trace-save] is_autosave -> {}", self.save_state.last_result);
+                ExtCallOutcome::Value(self.save_state.last_result)
+            }
+            20 => {
+                self.pop_ext_args(0);
+                self.load_save_slot(-1, assets, resource_manager, sprites)
             }
             2 => {
                 let args = self.pop_ext_args(1);
@@ -7084,8 +7780,10 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(1)
             }
             22 => {
-                if let Some(sprites) = sprites {
-                    self.capture_thumbnail(sprites);
+                if self.save_state.capture_from_screen {
+                    if let Some(sprites) = sprites {
+                        self.capture_thumbnail(sprites);
+                    }
                 }
                 log::debug!(
                     "[trace-save] thumbnail_renew capture={} mosaic={}",
@@ -7113,7 +7811,8 @@ impl ScriptRuntime {
                 log::debug!("[trace-save] save_point_clear");
                 ExtCallOutcome::Value(1)
             }
-            3 | 6 | 21 | 29 => {
+            29 => self.ext_move_save_file(assets, resource_manager),
+            3 | 6 | 21 => {
                 self.pop_ext_args(1);
                 ExtCallOutcome::Value(1)
             }
@@ -7195,7 +7894,11 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(1)
             }
             11 => {
-                let args = self.pop_ext_args(1);
+                let arity = assets
+                    .script_arity(10, 11)
+                    .filter(|&count| count <= 1)
+                    .unwrap_or(1);
+                let args = self.pop_ext_args(arity);
                 let slot = args.first().copied().unwrap_or(0);
                 self.save_state.last_slot = slot;
                 if slot == SAVEPOINT_CLEAR_SLOT {
@@ -7264,6 +7967,10 @@ impl ScriptRuntime {
                         log::warn!("[trace-save] savesystemdata read lines failed: {err}");
                         return ExtCallOutcome::Value(0);
                     }
+                    if let Err(err) = self.write_portable_access_flags(manager.root()) {
+                        log::warn!("[trace-save] savesystemdata access flags failed: {err}");
+                        return ExtCallOutcome::Value(0);
+                    }
                 }
                 ExtCallOutcome::Value(1)
             }
@@ -7296,6 +8003,121 @@ impl ScriptRuntime {
         }
     }
 
+    fn load_save_slot(
+        &mut self,
+        slot: i32,
+        assets: &CoreAssets,
+        mut resource_manager: Option<&mut ResourceManager>,
+        sprites: Option<&mut SpriteSystem>,
+    ) -> ExtCallOutcome {
+        self.save_state.last_slot = slot;
+        let snapshot = resource_manager
+            .as_deref_mut()
+            .and_then(|manager| {
+                let root = manager.root().to_owned();
+                read_runtime_save_snapshot_using(&root, slot, Some(manager)).ok()
+            })
+            .or_else(|| self.save_state.snapshots.get(&slot).cloned());
+        if let Some(snapshot) = snapshot {
+            log::debug!(
+                "[trace-save] load slot={slot} pc=0x{:08X} sprites={}",
+                snapshot.pc,
+                snapshot.sprites.len()
+            );
+            return self.restore_game_save(snapshot, sprites, assets);
+        }
+        // Exact audited Koikake saves restore native scene records.
+        // Other profiles retain the historical header-only fallback.
+        if let Some(snapshot) = resource_manager
+            .as_deref_mut()
+            .and_then(|manager| self.import_original_save_with_resources(manager, slot, assets))
+        {
+            log::debug!(
+                "[trace-save] load slot={slot} imported original save, resume pc=0x{:08X}",
+                snapshot.pc
+            );
+            return self.restore_game_save(snapshot, sprites, assets);
+        }
+        let has_file = resource_manager
+            .as_ref()
+            .and_then(|manager| {
+                find_loose_save_file(manager.root(), &original_save_filename(slot))
+            })
+            .is_some();
+        self.save_state.last_result = 0;
+        if has_file {
+            log::warn!(
+                "[trace-save] load slot={slot} file present but has no resumable snapshot"
+            );
+        }
+        log::debug!("[trace-save] load slot={slot} file={has_file} snapshot=false");
+        ExtCallOutcome::Value(0)
+    }
+
+    fn ext_move_save_file(
+        &mut self,
+        assets: &CoreAssets,
+        resource_manager: Option<&mut ResourceManager>,
+    ) -> ExtCallOutcome {
+        let arity = assets
+            .script_arity(10, 29)
+            .filter(|&count| matches!(count, 1 | 2))
+            .unwrap_or(1);
+        let args = self.pop_ext_args(arity);
+        if args.len() < arity {
+            return ExtCallOutcome::Block;
+        }
+        if arity < 2 {
+            return ExtCallOutcome::Value(1);
+        }
+        let dest = args[0];
+        let src = args[1];
+        if dest == src {
+            return ExtCallOutcome::Value(1);
+        }
+        let Some(manager) = resource_manager else {
+            let moved = if let Some(snapshot) = self.save_state.snapshots.remove(&src) {
+                self.save_state.snapshots.insert(dest, snapshot);
+                true
+            } else {
+                false
+            };
+            return ExtCallOutcome::Value(i32::from(moved));
+        };
+        let src_path = find_loose_save_file(manager.root(), &original_save_filename(src))
+            .unwrap_or_else(|| original_save_path(manager.root(), src));
+        let dest_path = original_save_path(manager.root(), dest);
+        let moved = if src_path.is_file() {
+            if let Some(parent) = dest_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::rename(&src_path, &dest_path).is_ok() {
+                true
+            } else if std::fs::copy(&src_path, &dest_path).is_ok() {
+                let _ = std::fs::remove_file(&src_path);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if moved {
+            self.save_state.snapshots.remove(&src);
+            self.save_state.snapshots.remove(&dest);
+            if let Some(lock) = self.save_state.locks.remove(&src) {
+                self.save_state.locks.insert(dest, lock);
+            } else {
+                self.save_state.locks.remove(&dest);
+            }
+            if self.save_state.remembered_slot == src {
+                self.save_state.remembered_slot = dest;
+            }
+        }
+        log::debug!("[trace-save] move_file dest={dest} src={src} moved={moved}");
+        ExtCallOutcome::Value(i32::from(moved))
+    }
+
     fn reset_adv(&mut self) {
         self.text_state.visible = false;
         self.text_state.show_wait_mark = false;
@@ -7322,27 +8144,91 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn set_presented_save_scene(&mut self, scene: crate::scene::FrameScene) {
+        if self.save_state.pending_adv_thumbnail_capture {
+            self.save_state.pending_adv_thumbnail_capture = false;
+            if self.save_state.capture_from_screen {
+                self.capture_thumbnail_from_scene(&scene);
+            }
+        }
         self.presented_save_scene = Some(scene);
     }
 
-    fn capture_thumbnail(&mut self, sprites: &SpriteSystem) {
+    fn rasterize_pending_thumbnail(
+        pending: &PendingThumbnailScene,
+    ) -> ((u32, u32, Vec<u8>), Vec<u8>) {
+        let logical_width = pending.scene.logical_width;
+        let logical_height = pending.scene.logical_height;
+        let factor = pending.mosaic.then_some(MOSAIC_FACTOR);
+        let full_rgba = crate::scene::rasterize_scene_rgba(&pending.scene);
+        let host_rgba = if let Some(mosaic) = factor {
+            mosaic_rgba(&full_rgba, logical_width, logical_height, mosaic)
+        } else {
+            full_rgba.clone()
+        };
+        let samples = vec![ThumbnailSprite {
+            x: 0,
+            y: 0,
+            width: logical_width,
+            height: logical_height,
+            rgba: full_rgba,
+        }];
+        let thumb_pixels = composite_thumbnail(
+            &samples,
+            logical_width,
+            logical_height,
+            pending.width as u32,
+            pending.height as u32,
+            factor,
+        );
+        ((logical_width, logical_height, host_rgba), thumb_pixels)
+    }
+
+    fn materialize_pending_thumbnail(&mut self) {
+        let Some(pending) = self.save_state.pending_thumbnail_scene.take() else {
+            return;
+        };
+        let (host_shot, thumb_pixels) = Self::rasterize_pending_thumbnail(&pending);
+        self.save_state.retrom_screenshot = Some(host_shot);
+        self.save_state.thumbnail_pixels = thumb_pixels;
+        self.save_state.thumbnail_size = [pending.width, pending.height];
+    }
+
+    fn capture_thumbnail_from_scene(&mut self, scene: &crate::scene::FrameScene) {
         let (width, height) = self.thumbnail_size_or_default();
-        let (mut logical_width, mut logical_height) = self.logical_size();
+        self.save_state.pending_thumbnail_scene = Some(PendingThumbnailScene {
+            scene: scene.clone(),
+            width,
+            height,
+            mosaic: self.save_state.mosaic_enabled,
+        });
+        self.save_state.thumbnail_pixels.clear();
+        self.save_state.retrom_screenshot = None;
+        self.save_state.thumbnail_size = [width, height];
+    }
+
+    fn capture_thumbnail(&mut self, sprites: &SpriteSystem) {
         // Capture the complete last presented frame before menu scripts remove
         // or replace its layers. MSprites, text and scene effects are absent
         // from the Game wrapper's ordinary sprite-slot map.
-        let samples = if let Some(scene) = &self.presented_save_scene {
-            logical_width = scene.logical_width;
-            logical_height = scene.logical_height;
-            vec![ThumbnailSprite {
-                x: 0, y: 0,
-                width: scene.logical_width, height: scene.logical_height,
-                rgba: crate::scene::rasterize_scene_rgba(scene),
-            }]
-        } else {
-            self.thumbnail_sprite_samples(sprites)
-        };
+        if let Some(scene) = self.presented_save_scene.clone() {
+            self.capture_thumbnail_from_scene(&scene);
+            return;
+        }
+        self.save_state.pending_thumbnail_scene = None;
+        let (width, height) = self.thumbnail_size_or_default();
+        let (logical_width, logical_height) = self.logical_size();
         let factor = self.save_state.mosaic_enabled.then_some(MOSAIC_FACTOR);
+        let samples = self.thumbnail_sprite_samples(sprites);
+        let full_rgba = composite_thumbnail(
+            &samples,
+            logical_width,
+            logical_height,
+            logical_width.max(1),
+            logical_height.max(1),
+            factor,
+        );
+        self.save_state.retrom_screenshot =
+            Some((logical_width.max(1), logical_height.max(1), full_rgba));
         self.save_state.thumbnail_pixels = composite_thumbnail(
             &samples,
             logical_width,
@@ -7386,7 +8272,11 @@ impl ScriptRuntime {
 
     fn current_save_prefix(&self, slot: i32) -> OriginalSavePrefix {
         let (width, height) = self.thumbnail_size_or_default();
-        let mut pixels = self.save_state.thumbnail_pixels.clone();
+        let mut pixels = if let Some(pending) = self.save_state.pending_thumbnail_scene.as_ref() {
+            Self::rasterize_pending_thumbnail(pending).1
+        } else {
+            self.save_state.thumbnail_pixels.clone()
+        };
         let expected = width as usize * height as usize * 4;
         if pixels.len() != expected {
             pixels.resize(expected, 0);
@@ -7479,11 +8369,83 @@ impl ScriptRuntime {
             extern "C" {
                 fn retrom_softpal_save(slot: i32, width: i32, height: i32, pixels: *const u8, length: usize);
             }
+            let (shot_width, shot_height, shot_pixels) =
+                match self.save_state.retrom_screenshot.as_ref() {
+                    Some((w, h, pixels))
+                        if *w > 0 && *h > 0 && pixels.len() == (*w as usize) * (*h as usize) * 4 =>
+                    {
+                        (*w as i32, *h as i32, pixels.as_slice())
+                    }
+                    _ => (
+                        prefix.thumb_width,
+                        prefix.thumb_height,
+                        prefix.pixels.as_slice(),
+                    ),
+                };
             unsafe {
-                retrom_softpal_save(slot, prefix.thumb_width, prefix.thumb_height, prefix.pixels.as_ptr(), prefix.pixels.len());
+                retrom_softpal_save(
+                    slot,
+                    shot_width,
+                    shot_height,
+                    shot_pixels.as_ptr(),
+                    shot_pixels.len(),
+                );
             }
         }
         Ok(path)
+    }
+
+    /// Returns true when at least one native numbered slot save (`save/saveN.dat`,
+    /// >= 512 bytes) exists under `root`, matching `retrom-runtime`'s SoftPAL
+    /// checkpoint codec progress rule so system-only writes never emit a
+    /// `SOFTPAL_NO_SAVE` error toast before the player has saved a slot.
+    pub(super) fn has_native_slot_save(root: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(root.join("save")) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return false;
+            };
+            let Some(digits) = name
+                .strip_prefix("save")
+                .and_then(|rest| rest.strip_suffix(".dat"))
+            else {
+                return false;
+            };
+            !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && entry
+                    .metadata()
+                    .map(|meta| meta.is_file() && meta.len() >= 512)
+                    .unwrap_or(false)
+        })
+    }
+
+    /// Notify the Retrom Emscripten bridge that persistent non-slot save data
+    /// (access unlocks, favorites, tips flags) changed under `/game/save`
+    /// without altering the last captured slot screenshot, gated on an existing
+    /// native slot save so system-only writes never trigger `SOFTPAL_NO_SAVE`.
+    pub(super) fn notify_retrom_system_save(root: &Path) {
+        if !Self::has_native_slot_save(root) {
+            return;
+        }
+        #[cfg(target_os = "emscripten")]
+        {
+            extern "C" {
+                fn retrom_softpal_save(
+                    slot: i32,
+                    width: i32,
+                    height: i32,
+                    pixels: *const u8,
+                    length: usize,
+                );
+            }
+            unsafe {
+                retrom_softpal_save(-1, 0, 0, std::ptr::null(), 0);
+            }
+        }
     }
 
     /// `thumbnail_set` and the save text draw calls blit into the target
@@ -7610,40 +8572,64 @@ impl ScriptRuntime {
             return ExtCallOutcome::Value(1);
         }
         self.save_state.capture_from_screen = false;
-        let Some(manager) = resource_manager else {
-            return ExtCallOutcome::Value(1);
-        };
+        self.save_state.pending_adv_thumbnail_capture = false;
+        self.save_state.pending_thumbnail_scene = None;
         let Some(name) = self.resolve_resource_string(value, assets, nls) else {
             return ExtCallOutcome::Value(1);
         };
-        let asset = match open_resource_variant(manager, &name, IMAGE_EXTENSIONS) {
-            Ok(asset) => asset,
-            Err(err) => {
-                log::warn!("[trace-save] load_thumbnail name={name:?} open failed: {err}");
-                return ExtCallOutcome::Value(1);
-            }
-        };
-        let decoded = match decode_asset_image(manager, &asset) {
-            Ok(decoded) => decoded,
-            Err(err) => {
-                log::warn!("[trace-save] load_thumbnail name={name:?} decode failed: {err}");
-                return ExtCallOutcome::Value(1);
-            }
-        };
+        let (src_width, src_height, src_rgba) =
+            if let Some((_a, r, g, b)) = parse_solid_color_name_argb(&name) {
+                let (lw, lh) = self.logical_size();
+                let w = lw.max(1);
+                let h = lh.max(1);
+                let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+                for _ in 0..(w as usize * h as usize) {
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                }
+                (w, h, rgba)
+            } else {
+                let Some(manager) = resource_manager else {
+                    return ExtCallOutcome::Value(1);
+                };
+                let asset = match open_resource_variant(manager, &name, IMAGE_EXTENSIONS) {
+                    Ok(asset) => asset,
+                    Err(err) => {
+                        log::warn!("[trace-save] load_thumbnail name={name:?} open failed: {err}");
+                        return ExtCallOutcome::Value(1);
+                    }
+                };
+                let decoded = match decode_asset_image(manager, &asset) {
+                    Ok(decoded) => decoded,
+                    Err(err) => {
+                        log::warn!(
+                            "[trace-save] load_thumbnail name={name:?} decode failed: {err}"
+                        );
+                        return ExtCallOutcome::Value(1);
+                    }
+                };
+                (decoded.width.max(1), decoded.height.max(1), decoded.rgba)
+            };
         let (width, height) = self.thumbnail_size_or_default();
+        let factor = self.save_state.mosaic_enabled.then_some(MOSAIC_FACTOR);
+        let host_rgba = if let Some(mosaic) = factor {
+            mosaic_rgba(&src_rgba, src_width, src_height, mosaic)
+        } else {
+            src_rgba.clone()
+        };
+        self.save_state.retrom_screenshot = Some((src_width, src_height, host_rgba));
         self.save_state.thumbnail_pixels = composite_thumbnail(
             &[ThumbnailSprite {
                 x: 0,
                 y: 0,
-                width: decoded.width,
-                height: decoded.height,
-                rgba: decoded.rgba,
+                width: src_width,
+                height: src_height,
+                rgba: src_rgba,
             }],
-            decoded.width.max(1),
-            decoded.height.max(1),
+            src_width,
+            src_height,
             width as u32,
             height as u32,
-            self.save_state.mosaic_enabled.then_some(MOSAIC_FACTOR),
+            factor,
         );
         self.save_state.thumbnail_size = [width, height];
         log::debug!("[trace-save] load_thumbnail name={name:?} size={width}x{height}");
@@ -7735,6 +8721,11 @@ impl ScriptRuntime {
             return ExtCallOutcome::Value(1);
         };
         let Some(path) = find_loose_save_file(manager.root(), &filename) else {
+            if let Some(sprites) = sprites {
+                if let Some(old) = self.save_state.text_sprites.remove(&(sprite_slot, x, y)) {
+                    sprites.release(old);
+                }
+            }
             log::debug!(
                 "[trace-save] savetimedraw slot={sprite_slot} save_slot={save_slot} filename={filename:?} missing"
             );
@@ -7774,6 +8765,15 @@ impl ScriptRuntime {
             .map(|modified| format_save_day(modified, args[4]))
             .unwrap_or_default();
         if text.is_empty() {
+            if let Some(sprites) = sprites {
+                if let Some(old) = self
+                    .save_state
+                    .text_sprites
+                    .remove(&(args[0], args[2], args[3]))
+                {
+                    sprites.release(old);
+                }
+            }
             return ExtCallOutcome::Value(1);
         }
         self.place_save_label(sprites, args[0], args[2], args[3], &text, "save-day");
@@ -7807,6 +8807,15 @@ impl ScriptRuntime {
             })
             .unwrap_or_default();
         if title.is_empty() {
+            if let Some(sprites) = sprites {
+                if let Some(old) = self
+                    .save_state
+                    .text_sprites
+                    .remove(&(args[0], args[2], args[3]))
+                {
+                    sprites.release(old);
+                }
+            }
             return ExtCallOutcome::Value(1);
         }
         // MAJOKOI.exe 0x41E360 calls 0x426920 before drawing: the two
@@ -7937,18 +8946,22 @@ impl ScriptRuntime {
         ExtCallOutcome::Value(i32::from(deleted))
     }
 
-    fn dispatch_system_button_stub(&mut self, index: u16) -> ExtCallOutcome {
+    fn dispatch_system_button_stub(&mut self, index: u16, assets: &CoreAssets) -> ExtCallOutcome {
         // Category 12 stores script point ids and a raw KeyOnEx repeat mask.
         // Enable gates each slot; 0xFFFF addresses every registered slot.
         match index {
             0 => {
-                let args = self.pop_ext_args(3);
-                if args.len() < 3 {
+                let arity = assets
+                    .script_arity(12, 0)
+                    .filter(|&count| matches!(count, 2 | 3))
+                    .unwrap_or(3);
+                let args = self.pop_ext_args(arity);
+                if args.len() < arity {
                     return ExtCallOutcome::Block;
                 }
                 let slot = args[0];
                 let image = args[1];
-                let state = args[2];
+                let state = args.get(2).copied().unwrap_or(0);
                 self.system_buttons.insert(
                     slot,
                     GameSystemButtonEntry {
@@ -8018,7 +9031,7 @@ impl ScriptRuntime {
         mut audio: Option<&mut AudioSystem>,
         input: Option<&PalInputState>,
     ) -> ExtCallOutcome {
-        if assets.registered_softpal && matches!(index, 13..=19 | 21..=24) {
+        if matches!(index, 13..=19 | 21..=24) {
             return self.dispatch_history_icons(index, assets, nls, resource_manager, audio);
         }
         match index {
@@ -8230,10 +9243,6 @@ impl ScriptRuntime {
                     "[trace-history] history_set resource_or_text={}",
                     self.history_state.current_text_value
                 );
-                ExtCallOutcome::Value(1)
-            }
-            17 | 18 | 19 => {
-                self.pop_ext_args(1);
                 ExtCallOutcome::Value(1)
             }
             20 => self.dispatch_history_get_text(assets, nls),
@@ -8505,6 +9514,16 @@ impl ScriptRuntime {
                 // through ext_set_window_text with scene access.
                 return ExtCallOutcome::Block;
             }
+            3 => {
+                // Native `yureaka_cn.exe 0x417B70`: pops 0, sets every access
+                // flag byte to 0xFF (unlocking all gallery/access predicates).
+                self.pop_ext_args(0);
+                self.access_all_unlocked = true;
+                for flags in self.access_updates.values_mut() {
+                    *flags = 3;
+                }
+                return ExtCallOutcome::Value(1);
+            }
             4 => {
                 // Native 0x411090 always pops eight, including in release
                 // mode where the debug-output formatting is skipped.
@@ -8527,6 +9546,21 @@ impl ScriptRuntime {
                     self.debug_window_state
                 );
                 return ExtCallOutcome::Value(self.debug_window_state);
+            }
+            8 => {
+                // Native `mekuiro.exe 0x40EEE0`: pops 0, returns current VM stack depth.
+                self.pop_ext_args(0);
+                return ExtCallOutcome::Value(self.stack.len() as i32);
+            }
+            9 => {
+                // Native `mekuiro.exe 0x40EE90`: pops 1 value and sets VM stack depth.
+                let args = self.pop_ext_args(1);
+                let Some(&new_len) = args.first() else {
+                    return ExtCallOutcome::Block;
+                };
+                let target = (new_len.max(0) as usize).min(self.stack.len());
+                self.stack.truncate(target);
+                return ExtCallOutcome::Continue;
             }
             _ => return ExtCallOutcome::Skip,
         }
@@ -8555,11 +9589,17 @@ impl ScriptRuntime {
     }
 
     fn native_delta_for_slot(&self, slot: i32, x: i32, y: i32) -> (f32, f32) {
+        let (logical_width, logical_height) = self.logical_size();
         self.game_sprite_wrapper_visuals
             .get(&slot)
             .copied()
-            .map(|visual| native_delta_for_visual(visual, x, y))
-            .unwrap_or_else(|| (native_delta_x(x), native_delta_y(y)))
+            .map(|visual| native_delta_for_visual(visual, x, y, logical_width, logical_height))
+            .unwrap_or_else(|| {
+                (
+                    native_delta_x(x, logical_width),
+                    native_delta_y(y, logical_height),
+                )
+            })
     }
 
     fn clear_pending_position_actions_for_slot(&mut self, slot: i32) {
@@ -8877,6 +9917,7 @@ impl ScriptRuntime {
         match index {
             2 => self.ext_sp_set(
                 4,
+                false,
                 assets,
                 nls,
                 resource_manager,
@@ -8885,7 +9926,11 @@ impl ScriptRuntime {
                 false,
             ),
             3 => self.ext_sp_set(
-                5,
+                assets
+                    .script_arity(3, 3)
+                    .filter(|&count| matches!(count, 4 | 5))
+                    .unwrap_or(5),
+                true,
                 assets,
                 nls,
                 resource_manager,
@@ -8893,16 +9938,17 @@ impl ScriptRuntime {
                 task_system,
                 false,
             ),
-            4 => self.ext_sp_set_pos_ex(sprites),
-            5 | 13 => self.ext_sp_cls(sprites, task_system),
+            4 => self.ext_sp_set_pos_ex(assets, sprites),
+            5 => self.ext_sp_cls(sprites, task_system),
+            13 => self.ext_sp_cls_or_access(assets, nls, sprites, task_system),
             11 => self.ext_sp_cls_ex(sprites, task_system),
             6 => self.ext_sp_set_alpha(sprites),
             7 => self.ext_sp_set_priority_lane(),
             8 => self.ext_sp_get_filename(sprites),
             9 => self.ext_sp_set_center(sprites),
             12 => self.ext_sprite_filter(sprites),
-            14 => self.ext_sp_move_ex(sprites),
-            15 => self.ext_sp_set_rect_pos(sprites),
+            14 => self.ext_sp_move_ex(assets, sprites),
+            15 => self.ext_sp_set_rect_pos(assets, sprites),
             16 => self.ext_sp_set_render_mode(sprites),
             17 => self.ext_sp_set_scale(sprites),
             18 => self.ext_sp_set_rotate(sprites),
@@ -8912,14 +9958,15 @@ impl ScriptRuntime {
             22 => self.ext_sp_text(assets, nls, sprites),
             23 => self.ext_face_cls(sprites),
             24 => self.ext_sp_set_rect(sprites),
-            25 => self.ext_sp_set_pos_move(sprites),
+            25 => self.ext_sp_set_pos_move(assets, sprites),
             26 => self.ext_sp_get_alpha(sprites),
             27 => self.ext_sp_get_rotate(sprites),
-            28 => self.ext_sp_get_pos_to_mem(sprites),
+            28 => self.ext_sp_get_pos_to_mem(assets, sprites),
             29 => self.ext_sp_get_dimension(sprites, true),
             30 => self.ext_sp_get_dimension(sprites, false),
             31 => self.ext_sp_surface_image(assets, nls, resource_manager, sprites),
             32 => self.ext_sp_create(assets, nls, resource_manager, sprites),
+            33 => self.ext_sp_anime_clear(task_system),
             34 => self.ext_sp_set_anim_param(),
             35 => self.ext_sp_get_anim_param(),
             36 => self.ext_sp_get_scale(sprites),
@@ -8928,6 +9975,8 @@ impl ScriptRuntime {
             39 => self.ext_sp_set_shake(sprites),
             40 => self.ext_sprite_paint(assets, nls, sprites),
             41 => self.ext_sp_set_anim(assets, nls, resource_manager, sprites, task_system),
+            42 => self.ext_sp_load_wait(),
+            43 => self.ext_sp_draw(sprites),
             44 => self.ext_sp_set_vis_clip(),
             46 => self.ext_sp_view_ctrl(sprites, true),
             47 => self.ext_sp_view_ctrl(sprites, false),
@@ -8941,6 +9990,8 @@ impl ScriptRuntime {
             55 => self.ext_sp_set_mask(assets, nls, resource_manager, sprites),
             56 => self.ext_sp_set_motion_pos(assets, nls, resource_manager, sprites),
             57 => self.ext_sp_set_anim(assets, nls, resource_manager, sprites, task_system),
+            58 => self.ext_sp_draw_text(assets, nls, sprites),
+            63 => self.ext_sp_boxblur(sprites),
             _ => ExtCallOutcome::Skip,
         }
     }
@@ -8952,20 +10003,74 @@ impl ScriptRuntime {
         resource_manager: Option<&mut ResourceManager>,
         sprites: Option<&mut SpriteSystem>,
     ) -> ExtCallOutcome {
-        let args = self.pop_ext_args(7);
-        if args.len() < 7 {
+        let arity = assets
+            .script_arity(8, 3)
+            .filter(|&count| matches!(count, 6 | 7))
+            .unwrap_or(7);
+        let raw_args = self.pop_ext_args(arity);
+        if raw_args.len() < arity {
             return ExtCallOutcome::Block;
         }
+        let args = if arity == 6 {
+            [
+                raw_args[0],
+                raw_args[1],
+                raw_args[2],
+                raw_args[3],
+                raw_args[4],
+                raw_args[5],
+                1,
+            ]
+        } else {
+            [
+                raw_args[0],
+                raw_args[1],
+                raw_args[2],
+                raw_args[3],
+                raw_args[4],
+                raw_args[5],
+                raw_args[6],
+            ]
+        };
         let name_value = args[2];
-        let Some(name) = self.resolve_resource_string(name_value, assets, nls) else {
+        let Some(mut name) = self.resolve_resource_string(name_value, assets, nls) else {
             return ExtCallOutcome::Value(0);
         };
-        self.create_button_from_name(&args, name, resource_manager, sprites)
+        let mut graphic_record = None;
+        let mut graphic_animation_name = None;
+        if let Some(record) = assets
+            .graphic_index
+            .as_ref()
+            .and_then(|index| index.lookup(&name))
+        {
+            if let Some(replacement) = record.replacement_resource() {
+                log::debug!(
+                    "[trace-button] btn_set graphic.dat key={name:?} image={replacement:?} animation={:?}",
+                    record.animation_resource()
+                );
+                name = replacement;
+            }
+            graphic_animation_name = record.animation_resource();
+            graphic_record = Some(record.clone());
+        }
+        self.create_button_from_name(
+            &args,
+            name,
+            graphic_record.as_ref(),
+            graphic_animation_name.as_deref(),
+            resource_manager,
+            sprites,
+        )
     }
 
     fn create_button_from_name(
-        &mut self, args: &[i32], name: String,
-        resource_manager: Option<&mut ResourceManager>, sprites: Option<&mut SpriteSystem>,
+        &mut self,
+        args: &[i32],
+        name: String,
+        graphic_record: Option<&crate::assets::GraphicRecord>,
+        graphic_animation_name: Option<&str>,
+        resource_manager: Option<&mut ResourceManager>,
+        sprites: Option<&mut SpriteSystem>,
     ) -> ExtCallOutcome {
         let (group, index, entry_flag) = (args[0], args[1], args[6]);
         if name.is_empty() {
@@ -9097,6 +10202,9 @@ impl ScriptRuntime {
         };
         desc.visible = true;
         desc.base_priority = button_render_priority(index, self.sprite_priority_cursor);
+        if let Some(record) = graphic_record {
+            apply_graphic_record_lanes(&mut desc, record, false);
+        }
         desc.smooth_upscale = true;
         desc.source_name = source_name.clone();
         let handle = sprites.create(desc);
@@ -9109,6 +10217,26 @@ impl ScriptRuntime {
                 log::warn!(
                     "[trace-button] btn_set group={group} index={index} asset={asset_name:?} unsupported named animation"
                 );
+            }
+        } else if let Some(animation_name) = graphic_animation_name {
+            match open_resource_variant(resource_manager, animation_name, ANIMATION_EXTENSIONS) {
+                Ok(animation_asset) => {
+                    if self.apply_named_sprite_animation(sprites, handle, &animation_asset.bytes) {
+                        log::debug!(
+                            "[trace-button] btn_set group={group} index={index} graphic.dat animation={animation_name:?} asset={:?}",
+                            animation_asset.name
+                        );
+                    } else {
+                        log::warn!(
+                            "[trace-button] btn_set group={group} index={index} graphic.dat animation={animation_name:?} unsupported"
+                        );
+                    }
+                }
+                Err(err) => {
+                    log::debug!(
+                        "[trace-button] btn_set group={group} index={index} graphic.dat animation={animation_name:?} open failed: {err}"
+                    );
+                }
             }
         }
         // args[3] is the script callback point invoked as a gosub when this button is clicked.
@@ -9143,6 +10271,130 @@ impl ScriptRuntime {
         ExtCallOutcome::Value(1)
     }
 
+    /// Game category 8 index 27 (`btn_blt`, `mekuiro.exe 0x40DE30`): pops 11
+    /// arguments `(group, index, src_slot, click_pt, hover_pt, leave_pt,
+    /// entry_flag, rect_w, rect_h, off_x, off_y)` and clones `src_slot`'s
+    /// sprite pixels into a registered button entry.
+    fn ext_btn_blt(&mut self, sprites: Option<&mut SpriteSystem>) -> ExtCallOutcome {
+        let args = self.pop_ext_args(11);
+        if args.len() != 11 {
+            return ExtCallOutcome::Block;
+        }
+        let (group, index, src_slot) = (args[0], args[1], args[2]);
+        if group as u32 > 16 || index as u32 > 128 {
+            return ExtCallOutcome::Value(0);
+        }
+        let Some(sprites) = sprites else {
+            return ExtCallOutcome::Value(0);
+        };
+        let Some(src_handle) = self.game_sprites.get(&src_slot).copied() else {
+            return ExtCallOutcome::Value(0);
+        };
+        if let Some(old) = self.game_buttons.remove(&(group, index)) {
+            sprites.release(old.handle);
+        }
+        let priority = (self.sprite_priority_cursor + 4866)
+            .saturating_sub(index)
+            .saturating_neg();
+        let Some(handle) = sprites.copy_sprite_pixels(
+            src_handle,
+            priority,
+            format!("btn_blt:{group}:{index}:sp{src_slot}"),
+        ) else {
+            return ExtCallOutcome::Value(0);
+        };
+        if args[7] > 0 && args[8] > 0 {
+            sprites.set_rect(handle, Some(PalRect::new(0, 0, args[7], args[8])));
+        }
+        if args[9] > 0 && args[10] > 0 {
+            sprites.set_offset_rect(handle, args[9] as u32, args[10] as u32);
+        }
+        sprites.view_ctrl(handle, true);
+        let gosub_point = (args[3] > 0).then_some(args[3] as u32);
+        let registration_order = self.next_button_registration;
+        self.next_button_registration = self.next_button_registration.wrapping_add(1);
+        self.game_buttons.insert(
+            (group, index),
+            GameButtonEntry {
+                registration_order,
+                native_flags: args[6] as u32,
+                hover_callbacks: [args[4], args[5]].map(|v| (v > 0).then_some(v as u32)),
+                handle,
+                name: format!("btn_blt:{group}:{index}"),
+                visible: true,
+                enabled: true,
+                locked: self.button_groups.get(&group).is_some_and(|g| g.locked),
+                toggle: 0,
+                alpha: 255,
+                slider_offset: 0,
+                base_position: sprites
+                    .get(handle)
+                    .map_or([0; 2], |s| [s.position.x as i32, s.position.y as i32]),
+                slider_position: [0; 2],
+                hit_rect: None,
+                gosub_point,
+                anim_resource: None,
+                anim_play_flag: 0,
+            },
+        );
+        ExtCallOutcome::Value(1)
+    }
+
+    /// Game category 8 index 28 (`btn_link`, `mekuiro.exe 0x40E3A0`).
+    fn ext_btn_link(&mut self) -> ExtCallOutcome {
+        let args = self.pop_ext_args(3);
+        if args.len() != 3 {
+            return ExtCallOutcome::Block;
+        }
+        let (group, a, b) = (args[0], args[1], args[2]);
+        if group as u32 > 16 || a as u32 > 128 || b as u32 > 128 {
+            return ExtCallOutcome::Value(0);
+        }
+        self.button_links.insert((group, a), b);
+        self.button_links.insert((group, b), a);
+        ExtCallOutcome::Value(1)
+    }
+
+    /// Game category 8 index 30 (`btn_get_link`, `mekuiro.exe 0x40E4B0`).
+    fn ext_btn_get_link(&mut self) -> ExtCallOutcome {
+        let args = self.pop_ext_args(2);
+        if args.len() != 2 {
+            return ExtCallOutcome::Block;
+        }
+        let (group, index) = (args[0], args[1]);
+        if group as u32 > 16 || index as u32 > 128 {
+            return ExtCallOutcome::Value(0);
+        }
+        ExtCallOutcome::Value(self.button_links.get(&(group, index)).copied().unwrap_or(0))
+    }
+
+    /// Game category 8 index 31 (`btn_set_tips`, `mekuiro.exe 0x40E590`).
+    fn ext_btn_set_tips(&mut self) -> ExtCallOutcome {
+        let args = self.pop_ext_args(3);
+        if args.len() != 3 {
+            return ExtCallOutcome::Block;
+        }
+        let (group, index, tip) = (args[0], args[1], args[2]);
+        if group as u32 > 16 || index as u32 > 128 {
+            return ExtCallOutcome::Value(0);
+        }
+        self.button_tips.insert((group, index), tip);
+        ExtCallOutcome::Value(1)
+    }
+
+    /// Game category 8 index 32 (`btn_get_tips`, `mekuiro.exe 0x40E690`).
+    fn ext_btn_get_tips(&mut self) -> ExtCallOutcome {
+        let args = self.pop_ext_args(2);
+        if args.len() != 2 {
+            return ExtCallOutcome::Block;
+        }
+        let (group, index) = (args[0], args[1]);
+        if group as u32 > 16 || index as u32 > 128 {
+            return ExtCallOutcome::Value(0);
+        }
+        ExtCallOutcome::Value(self.button_tips.get(&(group, index)).copied().unwrap_or(0))
+    }
+
     /// Release every registered button group and its sprites. Scripts re-run
     /// the boot-time global init (text_init et al.) when long-jumping back to
     /// the title; that path never btn_uninits the abandoned screen groups, so
@@ -9165,6 +10417,8 @@ impl ScriptRuntime {
             }
         }
         self.game_buttons.clear();
+        self.button_links.clear();
+        self.button_tips.clear();
         self.pending_button_reactions.clear();
         self.button_sound_hover.clear();
         self.button_callback_hover.clear();
@@ -9222,6 +10476,8 @@ impl ScriptRuntime {
         let group = args.first().copied().unwrap_or(-1);
         self.clear_button_capture(group, -1);
         self.button_children.retain(|&(g, _), _| group >= 0 && g != group);
+        self.button_links.retain(|&(g, _), _| group >= 0 && g != group);
+        self.button_tips.retain(|&(g, _), _| group >= 0 && g != group);
         self.retire_button_sounds(group);
         self.pending_button_reactions.retain(|&g, _| group >= 0 && g != group);
         self.button_callback_hover.retain(|&g, _| group >= 0 && g != group);
@@ -9707,14 +10963,18 @@ impl ScriptRuntime {
         resource_manager: Option<&mut ResourceManager>,
         sprites: Option<&mut SpriteSystem>,
     ) -> ExtCallOutcome {
-        let args = self.pop_ext_args(4);
-        if args.len() < 4 {
+        let arity = assets
+            .script_arity(8, 21)
+            .filter(|&count| matches!(count, 3 | 4))
+            .unwrap_or(4);
+        let args = self.pop_ext_args(arity);
+        if args.len() < arity {
             return ExtCallOutcome::Block;
         }
         let group = args[0];
         let index = args[1];
         let anim_value = args[2];
-        let play_flag = args[3];
+        let play_flag = args.get(3).copied().unwrap_or(1);
         let anim_name = self.resolve_resource_string(anim_value, assets, nls);
         let matched = self.matching_button_handles(group, index);
         if matched.is_empty() {
@@ -9852,12 +11112,20 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(self.bgm_volume_percent)
             }
             4 => {
-                // bgm_get_auto_volume(): SOUND menu queries this zero-arg value
-                // to seed the auto/BGM slider.  Native keeps this separate
-                // from the ordinary BGM group volume.
-                self.pop_ext_args(0);
-                ExtCallOutcome::Value(self.bgm_auto_volume_percent)
+                // PAL 224 (`FH.exe 0x408B40`) binds 4:4 to `_bgm_play_cross(name, fade_ms)`.
+                // Later builds bind 4:4 to zero-argument `bgm_get_auto_volume()`.
+                let arity = assets
+                    .script_arity(4, 4)
+                    .filter(|&count| count <= 2)
+                    .unwrap_or(0);
+                if arity == 2 {
+                    self.ext_bgm_play_cross(assets, nls, resource_manager, audio)
+                } else {
+                    self.pop_ext_args(arity);
+                    ExtCallOutcome::Value(self.bgm_auto_volume_percent)
+                }
             }
+            5 => self.ext_bgm_set_volume_users(assets, nls, resource_manager, audio),
             6 => self.ext_bgm_set_auto_volume(audio),
             8 => self.ext_bgm_filename(assets, nls),
             9 => self.ext_bgm_load(assets, nls, resource_manager, audio),
@@ -9872,8 +11140,8 @@ impl ScriptRuntime {
             13 => self.ext_mute_master_volume(audio),
             14 => self.ext_bgm_mute(audio),
             15 => self.ext_mute_bgm_auto_volume(),
-            16 => ExtCallOutcome::Value(0),
-            17 => ExtCallOutcome::Value(0),
+            16 => self.ext_bgm_get_status(audio),
+            17 => self.ext_bgm_get_pos(assets, audio),
             18 => ExtCallOutcome::Value(0),
             _ => ExtCallOutcome::Skip,
         }
@@ -9894,9 +11162,22 @@ impl ScriptRuntime {
     ) -> ExtCallOutcome {
         match index {
             0 | 1 | 2 => self.ext_se_play(index, assets, nls, resource_manager, audio),
-            3 => self.ext_audio_stop(5, PalSoundGroup::GROUP4, audio),
+            3 => {
+                let arity = assets
+                    .script_arity(5, 3)
+                    .filter(|&count| matches!(count, 2 | 3))
+                    .unwrap_or(2);
+                let args = self.pop_ext_args(arity);
+                let slot = args.first().copied().unwrap_or(-1);
+                log::debug!("[trace-audio] stop category=5 slot={slot} arity={arity}");
+                self.release_audio_slot(5, PalSoundGroup::GROUP4, slot, audio)
+            }
             4 => {
-                let args = self.pop_ext_args(2);
+                let arity = assets
+                    .script_arity(5, 4)
+                    .filter(|&count| matches!(count, 1 | 2))
+                    .unwrap_or(2);
+                let args = self.pop_ext_args(arity);
                 let volume = args.first().copied().unwrap_or(100);
                 let slot = args.get(1).copied().unwrap_or(0);
                 self.se_volume_percent.insert(slot, clamp_percent(volume));
@@ -9926,7 +11207,35 @@ impl ScriptRuntime {
                 let slot = args.first().copied().unwrap_or(-1);
                 self.release_audio_slot(5, PalSoundGroup::GROUP4, slot, audio)
             }
+            7 if assets.script_arity(5, 7) == Some(4) => {
+                // Legacy 2009 `_se_play_ex2(slot, name, flags, fade_ms)` occupies 5:7.
+                let args = self.pop_ext_args(4);
+                if args.len() < 4 {
+                    return ExtCallOutcome::Block;
+                }
+                let slot = if args[0] == -1 {
+                    self.next_free_audio_slot(5, 16)
+                } else {
+                    args[0]
+                };
+                self.audio_load_and_play(
+                    5,
+                    slot,
+                    PalSoundGroup::GROUP4,
+                    args[1],
+                    args[2],
+                    100,
+                    true,
+                    None,
+                    assets,
+                    nls,
+                    resource_manager,
+                    audio,
+                    args[3],
+                )
+            }
             7 => self.ext_se_wait(audio),
+            13 => self.ext_se_set_pan(),
             14 => self.ext_se_mute(audio),
             _ => ExtCallOutcome::Skip,
         }
@@ -9946,18 +11255,21 @@ impl ScriptRuntime {
         nls: Nls,
         resource_manager: Option<&mut ResourceManager>,
         audio: Option<&mut AudioSystem>,
+        input: Option<&PalInputState>,
     ) -> ExtCallOutcome {
         match index {
-            0 => self.ext_voice_play(assets, nls, resource_manager, audio),
+            0 => self.ext_voice_play(assets, nls, resource_manager, audio, input),
             1 => self.ext_audio_stop(13, PalSoundGroup::GROUP1, audio),
             2 => {
                 let args = self.pop_ext_args(1);
                 self.text_state.voice_volume = clamp_percent(args.first().copied().unwrap_or(100));
                 if let Some(audio) = audio {
-                    let _ = audio.set_group_volume(
-                        PalSoundGroup::GROUP1,
-                        percent_to_volume(self.text_state.voice_volume),
-                    );
+                    let volume = if self.text_state.voice_muted {
+                        PalVolume::MIN
+                    } else {
+                        percent_to_volume(self.text_state.voice_volume)
+                    };
+                    let _ = audio.set_group_volume(PalSoundGroup::GROUP1, volume);
                 }
                 ExtCallOutcome::Value(1)
             }
@@ -9969,26 +11281,52 @@ impl ScriptRuntime {
                 self.ext_set_voice_info(assets, nls)
             }
             5 => {
-                // voice_enable(slot, enabled, extra): category 13 index 5 is
-                // observed popping three values; the SOUND menu per-character
-                // mute checks drive it with the unit slot.  Negative slots keep
-                // the historical global latch behavior.
-                let args = self.pop_ext_args(3);
+                // voice_enable(slot, enabled[, apply_now]): older builds push
+                // two words, later builds push three. Native sub_42A5B0 updates
+                // the voice_info registry (slots 0..31 and -1 fallback) and,
+                // when apply_now != 0, refreshes active voice channels 0..8.
+                let arity = assets
+                    .script_arity(13, 5)
+                    .filter(|&count| matches!(count, 2 | 3))
+                    .unwrap_or(3);
+                let args = self.pop_ext_args(arity);
                 let slot = args.first().copied().unwrap_or(-1);
-                let enabled = args.get(1).copied().unwrap_or(1) != 0;
-                if slot < 0 {
+                let enabled_raw = args.get(1).copied().unwrap_or(1);
+                let enabled = enabled_raw != 0;
+                let apply_now = args.get(2).copied().unwrap_or(0) != 0;
+                if let Some(record) = self.text_state.voice_info.get_mut(&slot) {
+                    record.enabled = enabled_raw;
+                    let channel_percent = if record.enabled != 0 {
+                        record.volume.clamp(0, 100)
+                    } else {
+                        0
+                    };
+                    if slot >= 0 {
+                        self.voice_ex_enabled.insert(slot, enabled);
+                    }
+                    if apply_now {
+                        self.apply_voice_info_channel_volume(audio, channel_percent);
+                    }
+                } else if slot < 0 {
                     self.text_state.voice_enabled = enabled;
                 } else {
                     self.voice_ex_enabled.insert(slot, enabled);
+                    if apply_now {
+                        let channel_percent = self.voice_unit_channel_percent(slot);
+                        self.apply_voice_info_channel_volume(audio, channel_percent);
+                    }
                 }
                 ExtCallOutcome::Value(1)
             }
             6 | 13 => {
-                // is_voice_enable(slot): per-slot answer when the unit grid
-                // queries a character, global latch for negative slots.
+                // is_voice_enable(slot): reads voice_info[slot] when registered
+                // (including the -1 fallback slot), otherwise falls back to
+                // per-slot unit state or the global latch.
                 let args = self.pop_ext_args(1);
                 let slot = args.first().copied().unwrap_or(-1);
-                let enabled = if slot < 0 {
+                let enabled = if let Some(record) = self.text_state.voice_info.get(&slot) {
+                    record.enabled != 0
+                } else if slot < 0 {
                     self.text_state.voice_enabled
                 } else {
                     self.voice_ex_enabled
@@ -10014,26 +11352,54 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(1)
             }
             11 => {
-                // get_voice_ex_volume(slot): per-character voice percent for the
-                // SOUND menu unit grid; slots without an entry follow the global
-                // voice volume.
+                // get_voice_ex_volume(slot): reads voice_info[slot].volume when
+                // registered (including the -1 fallback slot), otherwise falls
+                // back to CSV unit volume or global voice volume.
                 let args = self.pop_ext_args(1);
                 let slot = args.first().copied().unwrap_or(0);
-                let value = self
-                    .voice_ex_volume_percent
-                    .get(&slot)
-                    .copied()
-                    .unwrap_or(self.text_state.voice_volume);
+                let value = if let Some(record) = self.text_state.voice_info.get(&slot) {
+                    record.volume
+                } else {
+                    self.voice_ex_volume_percent
+                        .get(&slot)
+                        .copied()
+                        .unwrap_or(self.text_state.voice_volume)
+                };
                 ExtCallOutcome::Value(value)
             }
             12 => {
-                // set_voice_ex_volume(slot, volume, extra): the drag loop pushes
-                // the character slot, the slider percent, and a third scratch
-                // value (unmapped in native notes); all three are consumed.
-                let args = self.pop_ext_args(3);
+                // set_voice_ex_volume(slot, volume[, apply_now]): older builds
+                // push two words, later builds push three. Native sub_42A6C0
+                // updates voice_info[slot].volume (slots 0..31 and -1 fallback)
+                // and, when apply_now != 0, refreshes active voice channels 0..8.
+                let arity = assets
+                    .script_arity(13, 12)
+                    .filter(|&count| matches!(count, 2 | 3))
+                    .unwrap_or(3);
+                let args = self.pop_ext_args(arity);
                 let slot = args.first().copied().unwrap_or(0);
                 let volume = clamp_percent(args.get(1).copied().unwrap_or(100));
-                self.voice_ex_volume_percent.insert(slot, volume);
+                let apply_now = args.get(2).copied().unwrap_or(0) != 0;
+                if let Some(record) = self.text_state.voice_info.get_mut(&slot) {
+                    record.volume = volume;
+                    let channel_percent = if record.enabled != 0 {
+                        record.volume.clamp(0, 100)
+                    } else {
+                        0
+                    };
+                    if slot >= 0 {
+                        self.voice_ex_volume_percent.insert(slot, volume);
+                    }
+                    if apply_now {
+                        self.apply_voice_info_channel_volume(audio, channel_percent);
+                    }
+                } else {
+                    self.voice_ex_volume_percent.insert(slot, volume);
+                    if apply_now {
+                        let channel_percent = self.voice_unit_channel_percent(slot);
+                        self.apply_voice_info_channel_volume(audio, channel_percent);
+                    }
+                }
                 ExtCallOutcome::Value(1)
             }
             14 => {
@@ -10054,7 +11420,11 @@ impl ScriptRuntime {
                 // resolved sprite wrapper when mode == 0), and a <=32 byte
                 // string copied through sub_44B1E0. Playback snapshots the
                 // first matching prefix and follows that target every frame.
-                let args = self.pop_ext_args(4);
+                let arity = assets
+                    .script_arity(13, 16)
+                    .filter(|&count| matches!(count, 3 | 4))
+                    .unwrap_or(4);
+                let args = self.pop_ext_args(arity);
                 let slot = args.first().copied().unwrap_or(0);
                 let target = args.get(1).copied().unwrap_or(-1);
                 let name_value = args.get(2).copied().unwrap_or(0);
@@ -10142,7 +11512,26 @@ impl ScriptRuntime {
             24 => self.ext_voice_mute(audio),
             21 => self.ext_bgv_set_volume(audio),
             23 => {
-                self.pop_ext_args(1);
+                // Native `rorolog.exe 0x42C280` (`set_bgv_auto_volume(ch, prefix)`)
+                // pops two arguments and stores the prefix per channel (`ch >= 0`).
+                let arity = assets
+                    .script_arity(13, 23)
+                    .filter(|&count| matches!(count, 1 | 2))
+                    .unwrap_or(2);
+                let args = self.pop_ext_args(arity);
+                if args.len() != arity {
+                    return ExtCallOutcome::Block;
+                }
+                if arity == 2 {
+                    let ch = args[0];
+                    if ch < 0 {
+                        return ExtCallOutcome::Value(0);
+                    }
+                    let prefix = self
+                        .resolve_resource_string(args[1], assets, nls)
+                        .unwrap_or_default();
+                    self.bgv_auto_volume_prefixes.insert(ch, prefix);
+                }
                 ExtCallOutcome::Value(1)
             }
             22 => {
@@ -10172,6 +11561,7 @@ impl ScriptRuntime {
     fn ext_sp_set(
         &mut self,
         arg_count: usize,
+        direct_coords: bool,
         assets: &CoreAssets,
         nls: Nls,
         resource_manager: Option<&mut ResourceManager>,
@@ -10197,6 +11587,9 @@ impl ScriptRuntime {
         if name.is_empty() {
             return ExtCallOutcome::Value(1);
         }
+        if !is_resource_clear_sentinel(&name) {
+            self.mark_resource_accessed(name_value, &name);
+        }
         if is_resource_clear_sentinel(&name) {
             if let Some(state) = self.game_msprites.remove(&slot) {
                 if let Some(handle) = state.handle { self.msprite_system.release(handle); }
@@ -10206,10 +11599,13 @@ impl ScriptRuntime {
                     sprites.release_transition_handle(transition);
                 }
             }
-            if let (Some(sprites), Some(old)) =
-                (sprites.as_deref_mut(), self.game_sprites.remove(&slot))
-            {
-                sprites.release(old);
+            if let Some(sprites) = sprites.as_deref_mut() {
+                self.clear_save_drawings(sprites, slot);
+                if let Some(old) = self.game_sprites.remove(&slot) {
+                    sprites.release(old);
+                }
+            } else {
+                self.game_sprites.remove(&slot);
             }
             self.game_sprite_placements.remove(&slot);
             self.game_sprite_native_scales.remove(&slot);
@@ -10307,6 +11703,7 @@ impl ScriptRuntime {
             0
         };
         self.clear_alpha_lanes_for_slot(slot);
+        self.clear_save_drawings(sprites, slot);
         self.game_sprite_vis_clip_slots.remove(&slot);
         if let Some(old) = self.game_sprites.remove(&slot) {
             if fade_replace {
@@ -10326,7 +11723,19 @@ impl ScriptRuntime {
             Err(err) => {
                 if let Some((a, r, g, b)) = parse_solid_color_name_argb(&name) {
                     return self.create_solid_sprite(
-                        sprites, slot, arg_count, raw_x, raw_y, raw_z, a, r, g, b, &name,
+                        sprites,
+                        slot,
+                        arg_count,
+                        direct_coords,
+                        raw_x,
+                        raw_y,
+                        raw_z,
+                        a,
+                        r,
+                        g,
+                        b,
+                        &name,
+                        graphic_record.as_ref(),
                     );
                 }
                 log::warn!("[trace-sprite] sp_set slot={slot} name={name:?} open failed: {err}");
@@ -10338,7 +11747,7 @@ impl ScriptRuntime {
         // art is intentionally cropped; only the script scale lane resizes it.
         // See ADR-0002 for the rejected height-fit approximation and evidence.
         let (native_x, native_y, native_z) = native_place_sprite(
-            arg_count,
+            direct_coords,
             raw_x,
             raw_y,
             raw_z,
@@ -10357,6 +11766,7 @@ impl ScriptRuntime {
             width: decoded.width,
             height: decoded.height,
             arg_count,
+            direct_coords,
             project_native_draw: false,
         };
         let project_native_draw = initial_visual.project_native_draw;
@@ -10429,6 +11839,7 @@ impl ScriptRuntime {
             slot,
             GameSpritePlacement {
                 arg_count,
+                direct_coords,
                 raw_x,
                 raw_y,
                 raw_z,
@@ -10573,6 +11984,7 @@ impl ScriptRuntime {
         if name.is_empty() {
             return ExtCallOutcome::Value(1);
         }
+        self.mark_resource_accessed(name_value, &name);
         let Some(resource_manager) = resource_manager else {
             return ExtCallOutcome::Value(0);
         };
@@ -10597,15 +12009,32 @@ impl ScriptRuntime {
                 return ExtCallOutcome::Value(0);
             }
         };
+        let (logical_width, logical_height) = self.logical_size();
         let (native_x, native_y) = if face.center_x == -1 || face.center_y == -1 {
             (
-                (decoded.offset_x + dx) as f32,
-                (decoded.offset_y + dy) as f32,
+                unproject_script_x(
+                    decoded.offset_x + scale_script_x(dx, logical_width),
+                    logical_width,
+                ),
+                unproject_script_y(
+                    decoded.offset_y + scale_script_y(dy, logical_height),
+                    logical_height,
+                ),
             )
         } else {
             (
-                (face.center_x as f32 * 1.5 - (decoded.cell_width as f32 * 0.5) + dx as f32),
-                (face.center_y as f32 * 1.5 - decoded.cell_height as f32 + dy as f32),
+                unproject_script_x(
+                    scale_script_x(face.center_x, logical_width)
+                        - (decoded.cell_width as i32 / 2)
+                        + scale_script_x(dx, logical_width),
+                    logical_width,
+                ),
+                unproject_script_y(
+                    scale_script_y(face.center_y, logical_height)
+                        - decoded.cell_height as i32
+                        + scale_script_y(dy, logical_height),
+                    logical_height,
+                ),
             )
         };
         let z = 4999i32
@@ -10620,13 +12049,13 @@ impl ScriptRuntime {
             width: decoded.width,
             height: decoded.height,
             arg_count: 5,
-            project_native_draw: true,
+            direct_coords: true,
+            project_native_draw: false,
         };
         let project_native_draw = face_visual.project_native_draw;
         let (x, y, _, _) = if project_native_draw {
             (native_x, native_y, z as f32, pal_scale_to_factor(100))
         } else {
-            let (logical_width, logical_height) = self.logical_size();
             render_from_native_wrapper(face_visual, logical_width, logical_height)
         };
         let surface_id = sprites.allocate_surface_id();
@@ -10662,7 +12091,9 @@ impl ScriptRuntime {
         // PalSprite adds position.z to base_priority, so compensate here to
         // keep the native depth's front-to-back direction.
         desc.base_priority = 0i32.saturating_sub(z).saturating_sub(z);
-        desc.visible = true;
+        // Native face_set commits face-slot sprites with current ADV text visibility
+        // rather than forcing them visible while the text window is hidden.
+        desc.visible = self.adv_face_layers_visible();
         desc.source_name = asset.name.clone();
         let face_alpha =
             self.computed_game_sprite_alpha_for_new_wrapper_sprite(face.sprite_slot, 255);
@@ -10684,6 +12115,7 @@ impl ScriptRuntime {
             face.sprite_slot,
             GameSpritePlacement {
                 arg_count: 5,
+                direct_coords: true,
                 raw_x: native_x.round() as i32,
                 raw_y: native_y.round() as i32,
                 raw_z: z,
@@ -10741,6 +12173,7 @@ impl ScriptRuntime {
         sprites: &mut SpriteSystem,
         slot: i32,
         arg_count: usize,
+        direct_coords: bool,
         raw_x: i32,
         raw_y: i32,
         raw_z: i32,
@@ -10749,6 +12182,7 @@ impl ScriptRuntime {
         g: u8,
         b: u8,
         source_name: &str,
+        graphic_record: Option<&crate::assets::GraphicRecord>,
     ) -> ExtCallOutcome {
         let (logical_width, logical_height) = self.logical_size();
         // Native synthetic color resources (`#AARRGGBB`, BK_BLACK/BK_WHITE)
@@ -10761,7 +12195,7 @@ impl ScriptRuntime {
         let width = expanded_solid_extent(logical_width, raw_x);
         let height = expanded_solid_extent(logical_height, raw_y);
         let (x, y, z) = place_sprite(
-            arg_count,
+            direct_coords,
             raw_x,
             raw_y,
             raw_z,
@@ -10799,6 +12233,9 @@ impl ScriptRuntime {
         desc.center_scale = true;
         desc.base_priority = game_sprite_priority(slot, self.sprite_priority_cursor);
         desc.visible = true;
+        if let Some(record) = graphic_record {
+            apply_graphic_record_lanes(&mut desc, record, false);
+        }
         desc.source_name = source_name.to_owned();
         let handle = sprites.create(desc);
         self.game_sprites.insert(slot, handle);
@@ -10806,7 +12243,7 @@ impl ScriptRuntime {
         self.game_sprite_base_alpha.entry(slot).or_insert(255);
         self.game_sprite_final_alpha_delta.insert(slot, 0);
         let (mut native_x, mut native_y, native_z) = native_place_sprite(
-            arg_count,
+            direct_coords,
             raw_x,
             raw_y,
             raw_z,
@@ -10817,7 +12254,7 @@ impl ScriptRuntime {
             logical_width,
             logical_height,
         );
-        if arg_count < 5 && height <= logical_height && raw_x != 0xFFFF && raw_y != 0xFFFF {
+        if !direct_coords && height <= logical_height && raw_x != 0xFFFF && raw_y != 0xFFFF {
             native_x = unproject_script_x(x, logical_width);
             native_y = unproject_script_y(y, logical_height);
         }
@@ -10831,6 +12268,7 @@ impl ScriptRuntime {
                 width,
                 height,
                 arg_count,
+                direct_coords,
                 project_native_draw: false,
             },
         );
@@ -10838,6 +12276,7 @@ impl ScriptRuntime {
             slot,
             GameSpritePlacement {
                 arg_count,
+                direct_coords,
                 raw_x,
                 raw_y,
                 raw_z,
@@ -10877,15 +12316,19 @@ impl ScriptRuntime {
         nls: Nls,
         sprites: Option<&mut SpriteSystem>,
     ) -> ExtCallOutcome {
-        let args = self.pop_ext_args(5);
-        if args.len() < 5 {
+        let arity = assets
+            .script_arity(3, 22)
+            .filter(|&count| matches!(count, 4..=6))
+            .unwrap_or(5);
+        let args = self.pop_ext_args(arity);
+        if args.len() < arity {
             return ExtCallOutcome::Block;
         }
         let slot = args[0];
         let text_value = args[1];
         let x = args[2];
         let y = args[3];
-        let z = args[4];
+        let z = args.get(4).copied().unwrap_or(0);
         if !(-1..=128).contains(&slot) {
             log::warn!("[trace-sprite] sptext slot out of range: {slot}");
             return ExtCallOutcome::Value(0);
@@ -11340,6 +12783,161 @@ impl ScriptRuntime {
         ExtCallOutcome::Value(1)
     }
 
+    /// Game category 3 index 13 varies across SoftPAL generations:
+    /// - PAL 224 (`FH.exe 0x411440`, 8 args): legacy `is_cg_viewed` returning
+    ///   `0`/`1` across up to 8 CG resource IDs.
+    /// - PAL 236..300 (`LeyLine.exe 0x417830`, `yureaka_cn.exe 0x430650`,
+    ///   3 args): `sp_cls_transition(slot, effect_id, duration_ms)`.
+    fn ext_sp_cls_or_access(
+        &mut self,
+        assets: &CoreAssets,
+        nls: Nls,
+        sprites: Option<&mut SpriteSystem>,
+        task_system: Option<&mut TaskSystem>,
+    ) -> ExtCallOutcome {
+        let arity = assets.script_arity(3, 13).unwrap_or(3);
+        if arity == 8 {
+            return self.ext_is_access(assets, nls, true);
+        }
+        if arity == 1 {
+            return self.ext_sp_cls(sprites, task_system);
+        }
+        let args = self.pop_ext_args(3);
+        if args.len() != 3 {
+            return ExtCallOutcome::Block;
+        }
+        let (slot, effect_id, duration_ms) = (args[0], args[1], args[2]);
+        if !(-1..=128).contains(&slot) {
+            return ExtCallOutcome::Value(0);
+        }
+        log::debug!(
+            "[trace-sprite] sp_cls_transition slot={slot} effect={effect_id} duration={duration_ms}"
+        );
+        self.stack.push(slot);
+        self.ext_sp_cls(sprites, task_system)
+    }
+
+    /// Game category 3 index 33 (`sp_anime_clear(slot)`, `mekuiro.exe 0x423940`).
+    fn ext_sp_anime_clear(&mut self, task_system: Option<&mut TaskSystem>) -> ExtCallOutcome {
+        let args = self.pop_ext_args(1);
+        let Some(&slot) = args.first() else {
+            return ExtCallOutcome::Block;
+        };
+        if !(-1..=128).contains(&slot) {
+            return ExtCallOutcome::Value(0);
+        }
+        if slot == -1 {
+            let handles: Vec<_> = self.game_sprite_animations.values().copied().collect();
+            self.game_sprite_animations.clear();
+            if let Some(task_system) = task_system {
+                for handle in handles {
+                    task_system.animation_release(handle);
+                }
+            }
+        } else if let Some(handle) = self.game_sprite_animations.remove(&slot) {
+            if let Some(task_system) = task_system {
+                task_system.animation_release(handle);
+            }
+        }
+        ExtCallOutcome::Value(1)
+    }
+
+    /// Game category 3 index 42 (`sp_load_wait(slot)`, `FH.exe 0x40F490`):
+    /// portable image loads are synchronous, so validate slot and succeed.
+    fn ext_sp_load_wait(&mut self) -> ExtCallOutcome {
+        let args = self.pop_ext_args(1);
+        let Some(&slot) = args.first() else {
+            return ExtCallOutcome::Block;
+        };
+        ExtCallOutcome::Value(i32::from((-1..=128).contains(&slot)))
+    }
+
+    /// Game category 3 index 43 (`sp_draw(slot)`, `FH.exe 0x40F3E0`): validates
+    /// slot and ensures an existing sprite is visible.
+    fn ext_sp_draw(&mut self, sprites: Option<&mut SpriteSystem>) -> ExtCallOutcome {
+        let args = self.pop_ext_args(1);
+        let Some(&slot) = args.first() else {
+            return ExtCallOutcome::Block;
+        };
+        if !(-1..=128).contains(&slot) {
+            return ExtCallOutcome::Value(0);
+        }
+        if let (Some(handle), Some(sprites)) = (self.game_sprites.get(&slot).copied(), sprites) {
+            sprites.view_ctrl(handle, true);
+        }
+        ExtCallOutcome::Value(1)
+    }
+
+    /// Game category 3 index 58 (`draw_text`, `mekuiro.exe 0x427A60`,
+    /// `yureaka_cn.exe 0x431700`): pops `(slot, text_id, x, y, flags)` and
+    /// composites rasterized text onto the existing sprite surface at `(x, y)`.
+    fn ext_sp_draw_text(
+        &mut self,
+        assets: &CoreAssets,
+        nls: Nls,
+        sprites: Option<&mut SpriteSystem>,
+    ) -> ExtCallOutcome {
+        let args = self.pop_ext_args(5);
+        if args.len() != 5 {
+            return ExtCallOutcome::Block;
+        }
+        let (slot, text_id, x, y) = (args[0], args[1], args[2], args[3]);
+        if !(-1..=128).contains(&slot) {
+            return ExtCallOutcome::Value(0);
+        }
+        let Some(text) = self
+            .resolve_script_string(text_id, assets, nls)
+            .or_else(|| self.resolve_resource_string(text_id, assets, nls))
+        else {
+            return ExtCallOutcome::Value(1);
+        };
+        let (Some(handle), Some(sprites)) = (self.game_sprites.get(&slot).copied(), sprites) else {
+            return ExtCallOutcome::Value(1);
+        };
+        let (text, temporary_size) = parse_pal_text_directives(&text);
+        if text.is_empty() {
+            return ExtCallOutcome::Value(1);
+        }
+        let saved_size = self.font_state.font_size();
+        if let Some(size) = temporary_size {
+            self.font_state.set_font_size(size);
+        }
+        let (width, height, rgba) = self.font_state.rasterize(&text);
+        if temporary_size.is_some() {
+            self.font_state.set_font_size(saved_size);
+        }
+        let _ = sprites.composite_rgba_to_sprite(handle, x, y, width, height, &rgba, 0, 0, width, height);
+        ExtCallOutcome::Value(1)
+    }
+
+    /// Game category 3 index 63 (`sp_boxblur`, `yureaka_cn.exe 0x431CD0`):
+    /// pops `(dst_slot, src_slot, rx, ry, param5, lane)` and applies a
+    /// separable box blur from `src_slot` into `dst_slot`.
+    fn ext_sp_boxblur(&mut self, sprites: Option<&mut SpriteSystem>) -> ExtCallOutcome {
+        let args = self.pop_ext_args(6);
+        if args.len() != 6 {
+            return ExtCallOutcome::Block;
+        }
+        let (dst_slot, src_slot, rx, ry, _param5, lane) =
+            (args[0], args[1], args[2], args[3], args[4], args[5]);
+        if !(-1..=128).contains(&dst_slot)
+            || !(-1..=128).contains(&src_slot)
+            || !(-1..=7).contains(&lane)
+        {
+            return ExtCallOutcome::Value(0);
+        }
+        if self.dispatch_skip_state() & 0x30 == 0 {
+            if let (Some(dst_handle), Some(src_handle), Some(sprites)) = (
+                self.game_sprites.get(&dst_slot).copied(),
+                self.game_sprites.get(&src_slot).copied(),
+                sprites,
+            ) {
+                let _ = sprites.box_blur(dst_handle, src_handle, rx, ry);
+            }
+        }
+        ExtCallOutcome::Value(1)
+    }
+
     fn ext_sp_set_alpha(&mut self, sprites: Option<&mut SpriteSystem>) -> ExtCallOutcome {
         let args = self.pop_ext_args(2);
         let (Some(slot), Some(alpha)) = (args.first().copied(), args.get(1).copied()) else {
@@ -11350,6 +12948,38 @@ impl ScriptRuntime {
             return ExtCallOutcome::Value(1);
         };
         if let Some(sprites) = sprites {
+            let tag = (slot as u32) & 0x0F00_0000;
+            if tag == 0x0100_0000 {
+                let alpha = alpha.clamp(0, 255) as u8;
+                if let Some(handle) = self.adv_window_layer(slot as u16) {
+                    sprites.set_alpha(handle, alpha);
+                    log::debug!(
+                        "[trace-sprite] sp_set_alpha slot={slot:#010X} adv_window_layer={} alpha={alpha}",
+                        slot as u16
+                    );
+                } else {
+                    log::debug!(
+                        "[trace-sprite] sp_set_alpha slot={slot:#010X} missing adv_window_layer={} alpha={alpha}",
+                        slot as u16
+                    );
+                }
+                return ExtCallOutcome::Value(1);
+            }
+            if let Some(key) = Self::packed_button_key(slot) {
+                let alpha = alpha.clamp(0, 255) as u8;
+                if let Some(entry) = self.game_buttons.get_mut(&key) {
+                    entry.alpha = alpha;
+                    sprites.set_alpha(entry.handle, alpha);
+                    log::debug!(
+                        "[trace-sprite] sp_set_alpha slot={slot:#010X} button={key:?} alpha={alpha}"
+                    );
+                } else {
+                    log::debug!(
+                        "[trace-sprite] sp_set_alpha slot={slot:#010X} missing button={key:?} alpha={alpha}"
+                    );
+                }
+                return ExtCallOutcome::Value(1);
+            }
             if let Some(layer) = encoded_layer {
                 let alpha = alpha.clamp(0, 255) as u8;
                 if self.apply_encoded_button_alpha_to(sprites, layer, target_slot, alpha, 0) {
@@ -11517,16 +13147,57 @@ impl ScriptRuntime {
         ExtCallOutcome::Value(1)
     }
 
-    fn ext_sp_set_pos_ex(&mut self, sprites: Option<&mut SpriteSystem>) -> ExtCallOutcome {
-        let args = self.pop_ext_args(4);
-        let (Some(slot), Some(x), Some(y), Some(z)) = (
-            args.first().copied(),
-            args.get(1).copied(),
-            args.get(2).copied(),
-            args.get(3).copied(),
-        ) else {
+    /// Game category 3 index 4 (`sp_set_pos`):
+    /// - Standard 2-arg form (`FH.exe 0x411E50`, `LeyLine.exe 0x417760`):
+    ///   pops `(slot, preset)` and positions the sprite horizontally by preset
+    ///   (`<= 0 => -w`, `1..=9 => (preset - 1) * (logical_w / 8) - w / 2`,
+    ///   `>= 10 => logical_w`) and vertically bottom-aligned (`logical_h - h`).
+    /// - 4-arg form (when `script_arity(3, 4) == Some(4)`): `(slot, x, y, z)`.
+    fn ext_sp_set_pos_ex(
+        &mut self,
+        assets: &CoreAssets,
+        sprites: Option<&mut SpriteSystem>,
+    ) -> ExtCallOutcome {
+        let arity = assets
+            .script_arity(3, 4)
+            .filter(|&count| matches!(count, 2 | 4))
+            .unwrap_or(2);
+        let args = self.pop_ext_args(arity);
+        if args.len() != arity {
             return ExtCallOutcome::Block;
-        };
+        }
+        if arity == 2 {
+            let (slot, preset) = (args[0], args[1]);
+            if !(-1..=128).contains(&slot) {
+                return ExtCallOutcome::Value(0);
+            }
+            let (logical_w, logical_h) = self.logical_size();
+            let (logical_w, logical_h) = (logical_w as i32, logical_h as i32);
+            if let (Some(handle), Some(sprites)) = (self.game_sprites.get(&slot).copied(), sprites) {
+                let (w, h) = sprites
+                    .get(handle)
+                    .map(|s| (s.cell_size.width as i32, s.cell_size.height as i32))
+                    .unwrap_or((0, 0));
+                let x = if preset <= 0 {
+                    -w
+                } else if preset >= 10 {
+                    logical_w
+                } else {
+                    (preset - 1) * (logical_w / 8) - (w >> 1)
+                };
+                let y = logical_h - h;
+                if let Some(visual) = self.game_sprite_wrapper_visuals.get_mut(&slot) {
+                    visual.native_x = unproject_script_x(x, logical_w as u32);
+                    visual.native_y = unproject_script_y(y, logical_h as u32);
+                    let _ = self.commit_game_sprite_wrapper_visual(sprites, slot, handle);
+                } else {
+                    let current_z = sprites.position(handle).map(|p| p.z).unwrap_or(0.0);
+                    let _ = sprites.set_pos_float(handle, x as f32, y as f32, current_z);
+                }
+            }
+            return ExtCallOutcome::Value(1);
+        }
+        let (slot, x, y, z) = (args[0], args[1], args[2], args[3]);
         log::debug!(
             "[trace-sprite] sp_set_pos pc=0x{:08X} slot={slot} pos=({x},{y},{z})",
             self.pc
@@ -11543,48 +13214,84 @@ impl ScriptRuntime {
     /// `33..35`).  Applying it as movement corrupts scene placement, so the
     /// portable runtime keeps the observable stack discipline and records the
     /// values until the dispatch-table/name conflict is resolved against the IDB.
-    fn ext_sp_move_ex(&mut self, sprites: Option<&mut SpriteSystem>) -> ExtCallOutcome {
-        let args = self.pop_ext_args(4);
-        let (Some(slot), Some(x), Some(y), Some(z)) = (
-            args.first().copied(),
-            args.get(1).copied(),
-            args.get(2).copied(),
-            args.get(3).copied(),
-        ) else {
+    fn ext_sp_move_ex(
+        &mut self,
+        assets: &CoreAssets,
+        sprites: Option<&mut SpriteSystem>,
+    ) -> ExtCallOutcome {
+        let arity = assets
+            .script_arity(3, 14)
+            .filter(|&count| matches!(count, 3 | 4))
+            .unwrap_or(4);
+        let args = self.pop_ext_args(arity);
+        if args.len() < arity {
             return ExtCallOutcome::Block;
-        };
+        }
+        let slot = args[0];
+        let x = args[1];
+        let y = args[2];
+        let z = args.get(3).copied().unwrap_or(0);
         log::debug!(
             "[trace-sprite] sp_move_ex/rotate-conflict pc=0x{:08X} slot={slot} args=({x},{y},{z})",
             self.pc
         );
+        if arity == 3 {
+            // Older 2D SoftPAL builds (e.g. FH.exe 0x411DA0) bind 3:14 to
+            // `_sp_set_pos(slot, x, y)` calling `PalSpriteSetPos`.
+            let (logical_width, logical_height) = self.logical_size();
+            let sx = scale_script_x(x, logical_width);
+            let sy = scale_script_y(y, logical_height);
+            if let (Some(handle), Some(sprites)) =
+                (self.game_sprites.get(&slot).copied(), sprites)
+            {
+                if let Some(visual) = self.game_sprite_wrapper_visuals.get_mut(&slot) {
+                    visual.native_x = unproject_script_x(sx, logical_width);
+                    visual.native_y = unproject_script_y(sy, logical_height);
+                    let _ = self.commit_game_sprite_wrapper_visual(sprites, slot, handle);
+                } else {
+                    let current_z = sprites.position(handle).map(|pos| pos.z).unwrap_or(0.0);
+                    let _ = sprites.set_pos_float(handle, sx as f32, sy as f32, current_z);
+                }
+            }
+            return ExtCallOutcome::Value(1);
+        }
         if let (Some(handle), Some(sprites)) = (self.game_sprites.get(&slot).copied(), sprites) {
             sprites.set_rotate_ex(handle, x as f32, y as f32, z as f32);
         }
         ExtCallOutcome::Value(1)
     }
 
-    fn ext_sp_set_pos_move(&mut self, sprites: Option<&mut SpriteSystem>) -> ExtCallOutcome {
-        let args = self.pop_ext_args(4);
-        let (Some(slot), Some(x), Some(y), Some(z)) = (
-            args.first().copied(),
-            args.get(1).copied(),
-            args.get(2).copied(),
-            args.get(3).copied(),
-        ) else {
+    fn ext_sp_set_pos_move(
+        &mut self,
+        assets: &CoreAssets,
+        sprites: Option<&mut SpriteSystem>,
+    ) -> ExtCallOutcome {
+        let arity = assets
+            .script_arity(3, 25)
+            .filter(|&count| matches!(count, 3 | 4))
+            .unwrap_or(4);
+        let args = self.pop_ext_args(arity);
+        if args.len() < arity {
             return ExtCallOutcome::Block;
-        };
-        // Newer Game.exe 0x44B900 updates the resolved wrapper's integer and
-        // float base coordinates directly. Packed button references use the
-        // same path, including while the button is still fully transparent.
-        if self.input_registered_profile {
-            if let Some(key) = Self::packed_button_key(slot) {
-                if let (Some(entry), Some(sprites)) = (self.game_buttons.get_mut(&key), sprites) {
-                    sprites.move_pos(entry.handle, x as f32, y as f32, z as f32);
-                    entry.base_position[0] = entry.base_position[0].wrapping_add(x);
-                    entry.base_position[1] = entry.base_position[1].wrapping_add(y);
-                }
-                return ExtCallOutcome::Continue;
+        }
+        let slot = args[0];
+        let x = args[1];
+        let y = args[2];
+        let z = args.get(3).copied().unwrap_or(0);
+        // Packed button references (`0x0200_0000 | group << 20 | index`) update
+        // the button sprite's relative coordinates directly across SoftPAL
+        // builds, matching `ext_sp_is`, `ext_sp_set_alpha`, and action lanes.
+        if let Some(key) = Self::packed_button_key(slot) {
+            if let (Some(entry), Some(sprites)) = (self.game_buttons.get_mut(&key), sprites) {
+                sprites.move_pos(entry.handle, x as f32, y as f32, z as f32);
+                entry.base_position[0] = entry.base_position[0].wrapping_add(x);
+                entry.base_position[1] = entry.base_position[1].wrapping_add(y);
             }
+            return if self.input_registered_profile {
+                ExtCallOutcome::Continue
+            } else {
+                ExtCallOutcome::Value(1)
+            };
         }
         if let (Some(handle), Some(sprites)) = (self.game_sprites.get(&slot).copied(), sprites) {
             // Game.exe sub_428640 (`sp_set_pos_move`) is an immediate relative
@@ -11593,9 +13300,11 @@ impl ScriptRuntime {
             // Art dimensions and script scale do not modify these deltas.
             // Keep wrapper state authoritative so later scale/transition calls
             // do not accumulate already-projected logical coordinates.
+            let (logical_width, logical_height) = self.logical_size();
             let mut used_wrapper = false;
             if let Some(visual) = self.game_sprite_wrapper_visuals.get_mut(&slot) {
-                let (native_dx, native_dy) = native_delta_for_visual(*visual, x, y);
+                let (native_dx, native_dy) =
+                    native_delta_for_visual(*visual, x, y, logical_width, logical_height);
                 visual.native_x += native_dx;
                 visual.native_y += native_dy;
                 visual.native_z += z as f32;
@@ -11604,7 +13313,6 @@ impl ScriptRuntime {
             if used_wrapper {
                 let _ = self.commit_game_sprite_wrapper_visual(sprites, slot, handle);
             } else {
-                let (logical_width, logical_height) = self.logical_size();
                 let dx = scale_script_x(x, logical_width) as f32;
                 let dy = scale_script_y(y, logical_height) as f32;
                 let dz = z as f32;
@@ -11719,15 +13427,22 @@ impl ScriptRuntime {
         Some((adjusted_x, adjusted_y))
     }
 
-    fn ext_sp_set_rect_pos(&mut self, sprites: Option<&mut SpriteSystem>) -> ExtCallOutcome {
-        let args = self.pop_ext_args(3);
-        let (Some(slot), Some(cell_x), Some(cell_y)) = (
-            args.first().copied(),
-            args.get(1).copied(),
-            args.get(2).copied(),
-        ) else {
+    fn ext_sp_set_rect_pos(
+        &mut self,
+        assets: &CoreAssets,
+        sprites: Option<&mut SpriteSystem>,
+    ) -> ExtCallOutcome {
+        let arity = assets
+            .script_arity(3, 15)
+            .filter(|&count| matches!(count, 1 | 3))
+            .unwrap_or(3);
+        let args = self.pop_ext_args(arity);
+        if args.len() < arity {
             return ExtCallOutcome::Block;
-        };
+        }
+        let slot = args[0];
+        let cell_x = args.get(1).copied().unwrap_or(0);
+        let cell_y = args.get(2).copied().unwrap_or(0);
         if let (Some(handle), Some(sprites)) = (self.game_sprites.get(&slot).copied(), sprites) {
             sprites.rect_set_pos(handle, cell_x, cell_y);
         }
@@ -12278,18 +13993,29 @@ impl ScriptRuntime {
     /// Game category 3 index 28 (`sub_427D10`) pops sprite slot and three
     /// Mem.dat destination indexes, then writes the composite native x/y/z
     /// position into each non--1 destination.
-    fn ext_sp_get_pos_to_mem(&mut self, sprites: Option<&mut SpriteSystem>) -> ExtCallOutcome {
-        let args = self.pop_ext_args(4);
-        if args.len() < 4 {
+    fn ext_sp_get_pos_to_mem(
+        &mut self,
+        assets: &CoreAssets,
+        sprites: Option<&mut SpriteSystem>,
+    ) -> ExtCallOutcome {
+        let arity = assets
+            .script_arity(3, 28)
+            .filter(|&count| matches!(count, 3 | 4))
+            .unwrap_or(4);
+        let args = self.pop_ext_args(arity);
+        if args.len() < arity {
             return ExtCallOutcome::Block;
         }
         let slot = args[0];
         let dst_x = args[1];
         let dst_y = args[2];
-        let dst_z = args[3];
-        let (x, y, z) = if let (Some(handle), Some(sprites)) =
-            (self.game_sprites.get(&slot).copied(), sprites)
-        {
+        let dst_z = args.get(3).copied().unwrap_or(-1);
+        let handle = self
+            .game_sprites
+            .get(&slot)
+            .copied()
+            .or_else(|| self.packed_button_sprite_handle(slot));
+        let (x, y, z) = if let (Some(handle), Some(sprites)) = (handle, sprites) {
             sprites
                 .get(handle)
                 .map(|sprite| {
@@ -12305,7 +14031,7 @@ impl ScriptRuntime {
         };
         for (dst, value) in [(dst_x, x), (dst_y, y), (dst_z, z)] {
             if dst >= 0 {
-                self.write_mem_dat_word(dst as usize, value);
+                self.write_temp_mem_absolute(dst, value);
             }
         }
         ExtCallOutcome::Value(1)
@@ -12479,11 +14205,17 @@ impl ScriptRuntime {
         if name.is_empty() {
             return ExtCallOutcome::Value(1);
         }
+        if !is_resource_clear_sentinel(&name) {
+            self.mark_resource_accessed(name_value, &name);
+        }
         if is_resource_clear_sentinel(&name) {
-            if let (Some(sprites), Some(old)) =
-                (sprites.as_deref_mut(), self.game_sprites.remove(&slot))
-            {
-                sprites.release(old);
+            if let Some(sprites) = sprites.as_deref_mut() {
+                self.clear_save_drawings(sprites, slot);
+                if let Some(old) = self.game_sprites.remove(&slot) {
+                    sprites.release(old);
+                }
+            } else {
+                self.game_sprites.remove(&slot);
             }
             if let Some(old) = self.game_sprite_transition_sources.remove(&slot) {
                 if let Some(sprites) = sprites.as_deref_mut() {
@@ -12634,6 +14366,7 @@ impl ScriptRuntime {
                 .copied()
                 .unwrap_or(GameSpritePlacement {
                     arg_count: 5,
+                    direct_coords: true,
                     raw_x: 0,
                     raw_y: 0,
                     raw_z: 0,
@@ -12644,7 +14377,7 @@ impl ScriptRuntime {
                 });
         let mut next_visual = inherited_visual.unwrap_or_else(|| {
             let (native_x, native_y, native_z) = native_place_sprite(
-                placement.arg_count,
+                placement.direct_coords,
                 placement.raw_x,
                 placement.raw_y,
                 placement.raw_z,
@@ -12663,6 +14396,7 @@ impl ScriptRuntime {
                 width: decoded.width,
                 height: decoded.height,
                 arg_count: placement.arg_count,
+                direct_coords: placement.direct_coords,
                 project_native_draw: false,
             }
         });
@@ -12670,6 +14404,7 @@ impl ScriptRuntime {
         next_visual.height = decoded.height;
         next_visual.raw_scale = native_scale;
         next_visual.arg_count = placement.arg_count;
+        next_visual.direct_coords = placement.direct_coords;
         next_visual.project_native_draw = inherited_visual
             .map(|visual| visual.project_native_draw)
             .unwrap_or(false);
@@ -12871,6 +14606,7 @@ impl ScriptRuntime {
             slot,
             GameSpritePlacement {
                 arg_count: placement.arg_count,
+                direct_coords: placement.direct_coords,
                 raw_x: placement.raw_x,
                 raw_y: placement.raw_y,
                 raw_z: placement.raw_z,
@@ -13068,8 +14804,10 @@ impl ScriptRuntime {
             self.temp_mem.truncate(DEFAULT_MEM_SIZE);
             self.temp_mem.shrink_to_fit();
         }
-        if let Some(sprites) = sprites {
-            self.capture_thumbnail(sprites);
+        if self.save_state.capture_from_screen {
+            if let Some(sprites) = sprites {
+                self.capture_thumbnail(sprites);
+            }
         }
         let (body, name) = self.adv_text_parts_for_render(assets, nls);
         let tips = self.capture_tips_snapshot_for_body(&body);
@@ -13277,6 +15015,8 @@ impl ScriptRuntime {
         self.save_state.armed = true;
         self.save_state.checkpoint = Some(snapshot);
         self.save_state.resume_checkpoint = None;
+        self.save_state.pending_adv_thumbnail_capture = false;
+        self.save_state.pending_thumbnail_scene = None;
         self.wait_task_handle = None;
         self.wait_task_kind = None;
         self.save_state.last_result = 1;
@@ -13292,6 +15032,8 @@ impl ScriptRuntime {
 
     fn restore_save_snapshot(&mut self, snapshot: RuntimeSaveSnapshot) {
         self.history_navigation.target = None;
+        self.pending_voice_wait_slot = None;
+        self.pending_voice_play_wait = None;
         if snapshot.version >= 17 { self.restore_thread(&snapshot.thread); }
         if let Some((strings, cursor)) = snapshot.dynamic_strings {
             self.dynamic_strings = strings;
@@ -13533,7 +15275,8 @@ impl ScriptRuntime {
         self.game_sprite_anim_params.clear();
         self.game_sprite_aspect_position_types.clear();
         self.game_sprite_vis_clip_slots.clear();
-        self.game_face_slots.clear();
+        // Keep session-wide `face_init` slot mappings across save loads so restored
+        // face-slot sprites stay coupled to `text_hide`/`text_show` visibility.
         self.game_sprite_base_alpha.clear();
         self.game_sprite_final_alpha_delta.clear();
         for state in self.game_msprites.values() {
@@ -13558,6 +15301,8 @@ impl ScriptRuntime {
             sprites.release(entry.handle);
         }
         self.game_buttons.clear();
+        self.button_links.clear();
+        self.button_tips.clear();
         self.button_push_queue.clear();
         // A load also drops any transient scene-skip mode; the script re-arms
         // skip or auto through its own handlers if the resumed scene wants
@@ -13618,13 +15363,44 @@ impl ScriptRuntime {
         &mut self, assets: &CoreAssets, nls: Nls,
         resource_manager: Option<&mut ResourceManager>, audio: Option<&mut AudioSystem>,
     ) -> ExtCallOutcome {
-        let args = self.pop_ext_args(7);
-        if args.len() != 7 { return ExtCallOutcome::Block; }
+        let arity = assets
+            .script_arity(4, 0)
+            .filter(|&count| matches!(count, 4 | 7))
+            .unwrap_or(7);
+        let raw_args = self.pop_ext_args(arity);
+        if raw_args.len() != arity { return ExtCallOutcome::Block; }
+        let (args, legacy_fade_duration) = if arity == 4 {
+            // Legacy PAL 224 four-argument `_bgm_play(name, fade_flag, fade_ms, loop_flag)`
+            // (`FH.exe 0x408F50`): uses auto-slot (`-1`) bank recycling so `GROUP3`
+            // is released when both BGM channels are occupied.
+            let loop_flag = i32::from(raw_args[3] != 0);
+            let fade_duration = if raw_args[1] != 0 {
+                let raw = raw_args[2].max(0) as u32;
+                if self.dispatch_skip_state() != 0 { (raw >> 4) as i32 } else { raw as i32 }
+            } else {
+                0
+            };
+            ([-1, raw_args[0], loop_flag, raw_args[2], 0, 0, 0], Some(fade_duration))
+        } else {
+            (
+                [
+                    raw_args[0],
+                    raw_args[1],
+                    raw_args[2],
+                    raw_args[3],
+                    raw_args[4],
+                    raw_args[5],
+                    raw_args[6],
+                ],
+                None,
+            )
+        };
         let slot = if args[0] == -1 { 0 } else { args[0] };
         if !(0..2).contains(&slot) { return ExtCallOutcome::Continue; }
         let Some(name) = self.resolve_resource_string(args[1], assets, nls) else {
             return Self::bgm_wrapper_result(assets, slot);
         };
+        self.mark_resource_accessed(args[1], &name);
         let Some(audio) = audio else {
             return Self::bgm_wrapper_result(assets, slot);
         };
@@ -13660,7 +15436,8 @@ impl ScriptRuntime {
             if let Err(error) = audio.set_load_range(handle, range) {
                 log::warn!("[trace-audio] BGM native range could not be applied: {error}");
             }
-            let duration = self.bgm_fade_duration(args[2], args[3]);
+            let duration = legacy_fade_duration
+                .unwrap_or_else(|| self.bgm_fade_duration(args[2], args[3]));
             if let Err(error) = audio.play_native(handle, args[2] & 1, duration) {
                 log::warn!("[trace-audio] BGM native PlayFade failed: {error}");
             }
@@ -13684,6 +15461,7 @@ impl ScriptRuntime {
         let Some(name) = self.resolve_resource_string(args[1], assets, nls) else {
             return Self::bgm_wrapper_result(assets, slot);
         };
+        self.mark_resource_accessed(args[1], &name);
         let Some(audio) = audio else {
             return Self::bgm_wrapper_result(assets, slot);
         };
@@ -13718,6 +15496,201 @@ impl ScriptRuntime {
             }
         }
         Self::bgm_wrapper_result(assets, slot)
+    }
+
+    /// Legacy PAL 224 `_bgm_play_cross(name, fade_ms)` (`FH.exe 0x408B40`):
+    /// crossfades from any currently playing BGM to the newly requested track.
+    fn ext_bgm_play_cross(
+        &mut self,
+        assets: &CoreAssets,
+        nls: Nls,
+        resource_manager: Option<&mut ResourceManager>,
+        audio: Option<&mut AudioSystem>,
+    ) -> ExtCallOutcome {
+        let args = self.pop_ext_args(2);
+        if args.len() != 2 {
+            return ExtCallOutcome::Block;
+        }
+        let name_value = args[0];
+        let mut fade_ms = args[1].max(0) as u32;
+        if self.dispatch_skip_state() != 0 {
+            fade_ms >>= 4;
+        }
+        let Some(name) = self.resolve_resource_string(name_value, assets, nls) else {
+            return ExtCallOutcome::Value(0);
+        };
+        if name.is_empty() {
+            return ExtCallOutcome::Value(1);
+        }
+        self.mark_resource_accessed(name_value, &name);
+        let Some(audio) = audio else {
+            return ExtCallOutcome::Value(1);
+        };
+        audio.set_pal_time(self.pal_time_ms);
+        // Native `FH.exe 0x408B40` calls `PalSoundReleaseEx(2)` whenever no
+        // free BGM channel remains in group 3 before loading the next track.
+        if audio.free_channel_count(PalSoundGroup::GROUP3) == 0 {
+            let _ = audio.release_group(PalSoundGroup::GROUP3);
+            self.game_audio.remove(&(4, 0));
+            self.game_audio.remove(&(4, 1));
+            self.bgm_slots.remove(&0);
+            self.bgm_slots.remove(&1);
+        }
+        let old_handle = self.game_audio.remove(&(4, 0));
+        if let Some(old_slot) = self.bgm_slots.remove(&0) {
+            self.bgm_slots.insert(1, old_slot);
+        }
+        if let Some(prev) = old_handle {
+            if let Some(stale) = self.game_audio.insert((4, 1), prev) {
+                let _ = audio.release(stale);
+            }
+            let _ = audio.stop_fade(prev, fade_ms);
+        }
+        if self.load_bgm_native(assets, 0, &name, 1, resource_manager, audio) {
+            let handle = self.game_audio[&(4, 0)];
+            let _ = audio.play_native(handle, 1, (fade_ms >> 1) as i32);
+            if let Some(state) = self.bgm_slots.get_mut(&0) {
+                state.playing = true;
+                state.looping = true;
+                state.loop_samples = audio.loop_samples(handle).ok();
+            }
+            ExtCallOutcome::Value(1)
+        } else {
+            ExtCallOutcome::Value(0)
+        }
+    }
+
+    /// Category 4 index 5 across SoftPAL generations:
+    /// - 1 arg (PAL 236/239): sets auto/user BGM volume percent.
+    /// - 2 args (PAL 224 `FH.exe 0x4089A0` `_bgm_play_past(fade_flag, fade_ms)`):
+    ///   replays the previous BGM track from slot 1.
+    /// - 3 args (PAL 255..300 `LeyLine.exe 0x409630`, `rorolog.exe 0x408ED0`,
+    ///   `yureaka_cn.exe 0x411410` `bgm_set_volume_users(slot, percent, fade_ms)`):
+    ///   adjusts per-channel BGM user volume on `slot`.
+    fn ext_bgm_set_volume_users(
+        &mut self,
+        assets: &CoreAssets,
+        _nls: Nls,
+        resource_manager: Option<&mut ResourceManager>,
+        audio: Option<&mut AudioSystem>,
+    ) -> ExtCallOutcome {
+        let arity = assets
+            .script_arity(4, 5)
+            .filter(|&count| matches!(count, 1 | 2 | 3))
+            .unwrap_or(3);
+        let args = self.pop_ext_args(arity);
+        if args.len() != arity {
+            return ExtCallOutcome::Block;
+        }
+        match arity {
+            1 => {
+                let percent = clamp_percent(args[0]);
+                self.bgm_user_volume_percent.insert(0, percent);
+                if let (Some(audio), Some(&handle)) = (audio, self.game_audio.get(&(4, 0))) {
+                    let _ = audio.set_channel_volume(handle, percent_to_volume(percent));
+                }
+                ExtCallOutcome::Value(1)
+            }
+            2 => {
+                let fade_flag = args[0] != 0;
+                let mut fade_ms = args[1].max(0) as u32;
+                if self.dispatch_skip_state() != 0 {
+                    fade_ms >>= 4;
+                }
+                let prev_name = self.bgm_slots.get(&1).map(|s| s.name.clone());
+                if let (Some(name), Some(audio)) = (prev_name, audio) {
+                    if self.load_bgm_native(assets, 0, &name, 1, resource_manager, audio) {
+                        let handle = self.game_audio[&(4, 0)];
+                        let _ = audio.play_native(handle, 1, if fade_flag { fade_ms as i32 } else { 0 });
+                        if let Some(state) = self.bgm_slots.get_mut(&0) {
+                            state.playing = true;
+                            state.looping = true;
+                        }
+                    }
+                }
+                ExtCallOutcome::Value(1)
+            }
+            _ => {
+                let (slot, percent, _fade_ms) = (args[0], clamp_percent(args[1]), args[2]);
+                self.bgm_user_volume_percent.insert(slot, percent);
+                if let (Some(audio), Some(&handle)) = (audio, self.game_audio.get(&(4, slot))) {
+                    let _ = audio.set_channel_volume(handle, percent_to_volume(percent));
+                }
+                ExtCallOutcome::Value(1)
+            }
+        }
+    }
+
+    /// Game category 4 index 16 (`get_bgm_status(ch)`, `koikoro.exe 0x40B040`,
+    /// `yureaka_cn.exe 0x411E50`): pops 1 channel index (`-1` selects the active
+    /// PAL BGM channel) and returns PAL sound status (or `-1` if no channel).
+    fn ext_bgm_get_status(&mut self, audio: Option<&mut AudioSystem>) -> ExtCallOutcome {
+        let args = self.pop_ext_args(1);
+        let Some(&ch_arg) = args.first() else {
+            return ExtCallOutcome::Block;
+        };
+        let Some(audio) = audio else {
+            return ExtCallOutcome::Value(-1);
+        };
+        let ch = if ch_arg == -1 { audio.now_channel() } else { ch_arg };
+        if ch < 0 {
+            return ExtCallOutcome::Value(-1);
+        }
+        ExtCallOutcome::Value(audio.native_group3_status(ch).unwrap_or(-1))
+    }
+
+    /// Game category 4 index 17 (`get_bgm_pos(ch, param)`, `koikoro.exe 0x40B0E0`,
+    /// `yureaka_cn.exe 0x411F00`): pops `(ch, param)` (`-1` selects the active
+    /// PAL BGM channel) and queries `PalSoundGetParam`.
+    fn ext_bgm_get_pos(
+        &mut self,
+        assets: &CoreAssets,
+        audio: Option<&mut AudioSystem>,
+    ) -> ExtCallOutcome {
+        let args = self.pop_ext_args(2);
+        if args.len() != 2 {
+            return ExtCallOutcome::Block;
+        }
+        let Some(audio) = audio else {
+            return ExtCallOutcome::Value(-1);
+        };
+        let ch = if args[0] == -1 { audio.now_channel() } else { args[0] };
+        if ch < 0 {
+            return ExtCallOutcome::Value(-1);
+        }
+        ExtCallOutcome::Value(
+            audio
+                .sound_param(ch, args[1], assets.extended_softpal)
+                .unwrap_or(-1),
+        )
+    }
+
+    /// Game category 5 index 13 (`se_set_pan(slot_step)`, `rorolog.exe 0x420C90`):
+    /// maps an integer step (`<0 => -64`, `0..=20 => step * 64`, `>20 => 1344`)
+    /// through `voice_autopan_limit` and stores the one-shot pan for the next
+    /// SE playback with `flags & 0x20`.
+    fn ext_se_set_pan(&mut self) -> ExtCallOutcome {
+        let args = self.pop_ext_args(1);
+        let Some(&step) = args.first() else {
+            return ExtCallOutcome::Block;
+        };
+        let mapped = if step < 0 {
+            -64
+        } else if step <= 20 {
+            step << 6
+        } else {
+            1344
+        };
+        let limit = self.text_state.voice_autopan_limit;
+        let pan = if mapped < 0 {
+            -limit
+        } else if mapped <= 1280 {
+            ((mapped as f32 / 1280.0) * (2 * limit) as f32 - limit as f32) as i32
+        } else {
+            limit
+        };
+        self.registered_se_pan = pan;
+        ExtCallOutcome::Value(1)
     }
 
     fn ext_bgm_stop(&mut self, assets: &CoreAssets, audio: Option<&mut AudioSystem>) -> ExtCallOutcome {
@@ -13923,14 +15896,16 @@ impl ScriptRuntime {
         resource_manager: Option<&mut ResourceManager>,
         audio: Option<&mut AudioSystem>,
     ) -> ExtCallOutcome {
-        let preloaded = self.preloaded_se_override.unwrap_or(assets.extended_softpal);
+        let preloaded = self
+            .preloaded_se_override
+            .unwrap_or_else(|| assets.script_preloaded_se());
         if index == 0 {
             let arity = if preloaded { 3 } else { 2 };
             let args = self.pop_ext_args(arity);
             if args.len() < arity {
                 return ExtCallOutcome::Block;
             }
-            let (slot, name_value) = if preloaded {
+            let (slot, name_value) = if preloaded || assets.script_arity(5, 2) == Some(3) {
                 (args[1], args[0])
             } else {
                 (args[0], args[1])
@@ -13958,6 +15933,10 @@ impl ScriptRuntime {
             }
             let slot = args[0];
             if let (Some(audio), Some(handle)) = (audio, self.game_audio.get(&(5, slot)).copied()) {
+                if args[1] & 0x20 != 0 {
+                    let _ = audio.set_channel_pan(handle, self.registered_se_pan);
+                    self.registered_se_pan = 0;
+                }
                 if args[1] & 4 != 0 {
                     let _ = audio.play_fade(handle, args[1] & 1 != 0, args[2]);
                 } else {
@@ -13965,6 +15944,29 @@ impl ScriptRuntime {
                 }
             }
             return ExtCallOutcome::Value(1);
+        }
+        if index == 2 && assets.script_arity(5, 2) == Some(3) {
+            // Legacy 2009 `_se_play_ex(name, flags, fade_ms)` auto-allocates a channel.
+            let args = self.pop_ext_args(3);
+            if args.len() < 3 {
+                return ExtCallOutcome::Block;
+            }
+            let slot = self.next_free_audio_slot(5, 16);
+            return self.audio_load_and_play(
+                5,
+                slot,
+                PalSoundGroup::GROUP4,
+                args[0],
+                args[1],
+                100,
+                true,
+                None,
+                assets,
+                nls,
+                resource_manager,
+                audio,
+                args[2],
+            );
         }
         let args = self.pop_ext_args(5);
         if args.len() < 5 {
@@ -14006,20 +16008,17 @@ impl ScriptRuntime {
             .and_then(|value| value.as_str().map(str::to_owned))
             .unwrap_or_else(|| "Sound.csv".to_owned());
         let headers = match resource_manager.open(&list_name) {
-            Ok(asset) => match resource_manager.nls().decode(&asset.bytes) {
-                Ok(text) => text
-                    .lines()
-                    .filter_map(|line| {
-                        let line = line.trim();
-                        if line.is_empty() || line.starts_with("//") {
-                            return None;
-                        }
-                        let header = line.split(',').next()?.trim().trim_matches('"');
-                        Some(header.to_owned())
-                    })
-                    .collect(),
-                Err(_) => Vec::new(),
-            },
+            Ok(asset) => decode_file_table_text(&asset.bytes, resource_manager.nls())
+                .lines()
+                .filter_map(|line| {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with("//") {
+                        return None;
+                    }
+                    let header = line.split(',').next()?.trim().trim_matches('"');
+                    Some(header.to_owned())
+                })
+                .collect(),
             Err(_) => Vec::new(),
         };
         self.voice_unit_headers = Some(headers);
@@ -14119,17 +16118,93 @@ impl ScriptRuntime {
         assets: &CoreAssets,
         nls: Nls,
         mut resource_manager: Option<&mut ResourceManager>,
-        audio: Option<&mut AudioSystem>,
+        mut audio: Option<&mut AudioSystem>,
+        input: Option<&PalInputState>,
     ) -> ExtCallOutcome {
-        let args = self.pop_ext_args(4);
-        if args.len() < 4 {
+        let skip_state = input
+            .map(|input| self.skip_state(input))
+            .unwrap_or_else(|| self.dispatch_skip_state());
+        if let Some(mut wait) = self.pending_voice_play_wait {
+            let advance_pressed = input.is_some_and(|input| {
+                let edge = if self.button_release_mode {
+                    input.raw_key_pull()
+                } else {
+                    input.raw_key_push()
+                };
+                edge & 0x0080_0006 != 0
+            });
+            for slot in 0..9i32 {
+                let bit = 1u16 << slot;
+                if wait.slot_mask & bit == 0 {
+                    continue;
+                }
+                let handle = self.game_audio.get(&(13, slot)).copied();
+                let playing = handle.is_some_and(|handle| {
+                    audio
+                        .as_deref()
+                        .is_some_and(|audio| audio.is_playing(handle).unwrap_or(false))
+                });
+                if playing {
+                    if skip_state != 0 || advance_pressed {
+                        wait.slot_mask &= !bit;
+                        if let (Some(handle), Some(audio)) = (handle, audio.as_deref_mut()) {
+                            let _ = audio.stop_fade(handle, 1000);
+                        }
+                    }
+                } else {
+                    wait.slot_mask &= !bit;
+                    if let Some(handle) = self.game_audio.remove(&(13, slot)) {
+                        if let Some(audio) = audio.as_deref_mut() {
+                            let _ = audio.release(handle);
+                        }
+                    }
+                }
+            }
+            if wait.slot_mask != 0 && (skip_state & 0x30) == 0 {
+                self.pending_voice_play_wait = Some(wait);
+                self.pc = self.pc.saturating_sub(self.extcall_instruction_size);
+                return ExtCallOutcome::Wait {
+                    value: wait.return_slot,
+                    request: WaitRequest::Frame(1),
+                };
+            }
+            self.pending_voice_play_wait = None;
+            return ExtCallOutcome::Wait {
+                value: wait.return_slot,
+                request: WaitRequest::Frame(1),
+            };
+        }
+        let arity = assets
+            .script_arity(13, 0)
+            .filter(|&count| matches!(count, 3 | 4))
+            .unwrap_or(4);
+        let raw_args = self.pop_ext_args(arity);
+        if raw_args.len() < arity {
             return ExtCallOutcome::Block;
         }
+        let args = if arity == 3 {
+            [-1, raw_args[0], raw_args[1], raw_args[2]]
+        } else {
+            [raw_args[0], raw_args[1], raw_args[2], raw_args[3]]
+        };
         let slot = if args[0] == -1 {
             self.next_free_audio_slot(13, 8)
         } else {
             args[0]
         };
+        let flags = args[2];
+        let fade_ms = args[3];
+        let Some(name) = self.resolve_resource_string(args[1], assets, nls) else {
+            return ExtCallOutcome::Value(0);
+        };
+        if name.is_empty() || is_resource_clear_sentinel(&name) {
+            return ExtCallOutcome::Value(slot);
+        }
+        // Native voice loader skips playback (and any `flags & 2` wait) while
+        // fast-forward or text skip is active unless `flags & 8` forces playback.
+        if (flags & 8) == 0 && (skip_state & 0x35) != 0 {
+            return ExtCallOutcome::Value(slot);
+        }
         // Game.exe sub_4447B0 passes the fourth argument to sub_442C10 as the
         // fade time used only by `PalSoundPlayFade` when `flags & 4` is set.
         // Voice loudness is controlled separately by voice_set_volume /
@@ -14138,29 +16213,70 @@ impl ScriptRuntime {
         // fully silent.
         // Per-character volume/mute from the SOUND unit grid rides the PAL
         // channel volume so it composes with the group-wide voice volume.
-        let unit_percent = self
-            .resolve_resource_string(args[1], assets, nls)
-            .zip(resource_manager.as_deref_mut())
-            .and_then(|(name, rm)| {
+        let unit_percent = resource_manager
+            .as_deref_mut()
+            .and_then(|rm| {
                 self.voice_unit_slot_for_name(rm, &name)
-                    .map(|slot| self.voice_unit_channel_percent(slot))
+                    .map(|unit_slot| self.voice_unit_channel_percent(unit_slot))
             })
             .unwrap_or(100);
-        self.audio_load_and_play(
-            13,
+        let started_mask = self.load_voice_audio_slots(
             slot,
             PalSoundGroup::GROUP1,
-            args[1],
-            args[2],
+            &name,
+            flags,
             unit_percent,
             true,
-            None,
-            assets,
-            nls,
+            fade_ms,
             resource_manager,
-            audio,
-            args[3],
-        )
+            audio.as_deref_mut(),
+        );
+        if started_mask == 0 {
+            return ExtCallOutcome::Value(0);
+        }
+        if (flags & 2) != 0 && (skip_state & 0x30) == 0 {
+            let mut active_mask = 0u16;
+            if let Some(audio) = audio.as_deref() {
+                for check_slot in 0..9i32 {
+                    let bit = 1u16 << check_slot;
+                    if started_mask & bit != 0
+                        && self
+                            .game_audio
+                            .get(&(13, check_slot))
+                            .copied()
+                            .is_some_and(|handle| audio.is_playing(handle).unwrap_or(false))
+                    {
+                        active_mask |= bit;
+                    }
+                }
+            }
+            if active_mask != 0 {
+                self.pending_voice_play_wait = Some(PendingVoicePlayWait {
+                    slot_mask: active_mask,
+                    return_slot: slot,
+                });
+                self.pc = self.pc.saturating_sub(self.extcall_instruction_size);
+                return ExtCallOutcome::Wait {
+                    value: slot,
+                    request: WaitRequest::Frame(1),
+                };
+            }
+        }
+        ExtCallOutcome::Value(slot)
+    }
+
+    /// Native `sub_42A6C0` / `sub_42A5B0` apply the updated `voice_info`
+    /// entry's channel gain across active voice lanes 0..8 when `apply_now != 0`.
+    fn apply_voice_info_channel_volume(&self, audio: Option<&mut AudioSystem>, percent: i32) {
+        let Some(audio) = audio else {
+            return;
+        };
+        let volume = PalVolume::from_raw(percent.clamp(0, 100).saturating_mul(100));
+        for voice_slot in 0..8 {
+            if let Some(&handle) = self.game_audio.get(&(13, voice_slot)) {
+                let _ = audio.set_channel_volume(handle, volume);
+            }
+        }
     }
 
     /// Game.exe 0x443150 caches a BGV percentage and updates PAL group 2.
@@ -14392,6 +16508,12 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(0)
             };
         }
+        let mut audio = audio;
+        let prefix_volume = if category == 5 {
+            self.registered_se_prefix_volume(&name)
+        } else {
+            None
+        };
         if self.load_named_audio(
             category,
             slot,
@@ -14402,8 +16524,21 @@ impl ScriptRuntime {
             play,
             loop_samples,
             resource_manager,
-            audio,
+            audio.as_deref_mut(),
         ) {
+            if category == 5 {
+                if let (Some(audio), Some(&handle)) =
+                    (audio.as_deref_mut(), self.game_audio.get(&(5, slot)))
+                {
+                    if let Some(raw) = prefix_volume {
+                        let _ = audio.set_channel_volume(handle, PalVolume::from_raw(raw));
+                    }
+                    if play && flags & 0x20 != 0 {
+                        let _ = audio.set_channel_pan(handle, self.registered_se_pan);
+                        self.registered_se_pan = 0;
+                    }
+                }
+            }
             ExtCallOutcome::Value(slot)
         } else {
             ExtCallOutcome::Value(0)
@@ -14426,8 +16561,34 @@ impl ScriptRuntime {
         resource_manager: Option<&mut ResourceManager>,
         audio: Option<&mut AudioSystem>,
     ) -> bool {
+        self.load_voice_audio_slots(
+            slot,
+            group,
+            name,
+            flags,
+            volume_percent,
+            play,
+            fade_ms,
+            resource_manager,
+            audio,
+        ) != 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_voice_audio_slots(
+        &mut self,
+        slot: i32,
+        group: PalSoundGroup,
+        name: &str,
+        flags: i32,
+        volume_percent: i32,
+        play: bool,
+        fade_ms: i32,
+        resource_manager: Option<&mut ResourceManager>,
+        audio: Option<&mut AudioSystem>,
+    ) -> u16 {
         let (Some(resources), Some(audio)) = (resource_manager, audio) else {
-            return false;
+            return 0;
         };
         // Native probes the playlist before opening the ordinary sound.
         let mix = if name.to_ascii_lowercase().ends_with(".mix") {
@@ -14449,14 +16610,19 @@ impl ScriptRuntime {
                     log::warn!("[trace-audio] voice play failed: {error}");
                 }
             }
-            return loaded;
+            return if loaded && (0..16).contains(&slot) {
+                1u16 << slot
+            } else {
+                0
+            };
         };
         let Some(members) = parse_mix_playlist(&mix.bytes) else {
             log::warn!("[trace-audio] invalid voice MIX {:?}", mix.name);
-            return false;
+            return 0;
         };
         self.release_adv_voice_slots(audio);
         let mut handles = Vec::new();
+        let mut mask = 0u16;
         for (lane, member) in members.iter().take(8).enumerate() {
             let percent = self.native_voice_channel_percent(member, flags).unwrap_or_else(|| {
                 self.voice_unit_slot_for_name(resources, member)
@@ -14465,6 +16631,7 @@ impl ScriptRuntime {
             if self.load_named_audio(13, lane as i32, group, member, flags,
                 percent, false, None, Some(resources), Some(audio)) {
                 handles.push(self.game_audio[&(13, lane as i32)]);
+                mask |= 1u16 << lane;
             }
         }
         if play {
@@ -14475,7 +16642,7 @@ impl ScriptRuntime {
                 }
             }
         }
-        !handles.is_empty()
+        mask
     }
 
     fn release_adv_voice_slots(&mut self, audio: &mut AudioSystem) {
@@ -14525,10 +16692,32 @@ impl ScriptRuntime {
                 return false;
             }
         };
+        let ogg_info = crate::audio::unwrap_ogg_bytes(&asset.bytes);
+        let embedded_loop = ogg_info.and_then(|(_, loop_bytes)| loop_bytes);
         #[cfg(target_os = "vita")]
-        let streaming = (group == PalSoundGroup::GROUP3 && asset.bytes.starts_with(b"OggS"))
+        let streaming = (group == PalSoundGroup::GROUP3 && ogg_info.is_some())
             .then(|| audio.load_streaming_ogg(asset.name.clone(), &asset.bytes, group));
-        #[cfg(not(target_os = "vita"))]
+        #[cfg(target_arch = "wasm32")]
+        let streaming = {
+            let load_gain = if category == 5 && (0..16).contains(&slot) && group == PalSoundGroup::GROUP4 {
+                self.registered_se_controls[slot as usize].load_gain()
+            } else {
+                0.0
+            };
+            let use_inline = ogg_info.is_some()
+                && load_gain <= 1.0
+                && (group == PalSoundGroup::GROUP3 || asset.bytes.len() >= 256 * 1024);
+            if use_inline {
+                match audio.load_inline_streaming_ogg(asset.name.clone(), &asset.bytes, group) {
+                    Ok(Some(handle)) => Some(Ok(handle)),
+                    Ok(None) => None,
+                    Err(err) => Some(Err(err)),
+                }
+            } else {
+                None
+            }
+        };
+        #[cfg(not(any(target_os = "vita", target_arch = "wasm32")))]
         let streaming: Option<anyhow::Result<AudioHandle>> = None;
         let loaded = if let Some(loaded) = streaming { loaded } else {
             // MIX playlists and non-Ogg sources retain their existing decoder.
@@ -14578,6 +16767,12 @@ impl ScriptRuntime {
         };
         if let Some((start, end)) = loop_samples {
             let _ = audio.set_loop_samples(handle, start, end);
+        } else if group == PalSoundGroup::GROUP3 {
+            if let Some((start_bytes, end_bytes)) = embedded_loop {
+                if let (Ok(start), Ok(end)) = (i32::try_from(start_bytes), i32::try_from(end_bytes)) {
+                    let _ = audio.set_start_end(handle, start, end);
+                }
+            }
         }
         let volume = PalVolume::from_raw(volume_percent.clamp(0, 100).saturating_mul(100));
         let _ = audio.set_channel_volume(handle, volume);
@@ -14703,29 +16898,29 @@ impl ScriptRuntime {
         ExtCallOutcome::Value(1)
     }
 
-    /// Game category 18 index 3 (`sub_41EBD0`) pops two string ids, resolves
-    /// both through the Game string helper, lowercases the payloads, and returns
-    /// `strcmp(lhs, rhs) != 0`.  Table-driven menu scripts branch on this while
-    /// scanning parsed CSV/file rows, so returning a constant corrupts control
-    /// flow and can make title/system pages fall through.
-    fn ext_string_not_equal(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
+    /// Game category 18 index 3 (`strstr` across SoftPAL builds: FH.exe
+    /// `0x40DCA0`, LeyLine.exe `0x410D80`, MAJOKOI.exe `0x411FE0`, koikoro.exe
+    /// `0x4190A0`) pops haystack then needle, resolves dynamic strings or
+    /// `FILE.DAT` slots, ASCII-lowercases both, and returns `1` when `needle`
+    /// occurs in `haystack` and `0` otherwise.
+    fn ext_string_contains(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
         let args = self.pop_ext_args(2);
         if args.len() != 2 {
             return ExtCallOutcome::Block;
         }
-        let lhs = self
-            .resolve_script_string(args[0], assets, nls)
+        let haystack = self
+            .resolve_file_or_dynamic_string(args[0], assets, nls)
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let rhs = self
-            .resolve_script_string(args[1], assets, nls)
+        let needle = self
+            .resolve_file_or_dynamic_string(args[1], assets, nls)
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let differs = lhs != rhs;
+        let found = haystack.contains(&needle);
         log::debug!(
-            "[trace-script] ext_0012_0003.string_not_equal lhs={lhs:?} rhs={rhs:?} -> {differs}"
+            "[trace-script] ext_0012_0003.strstr haystack={haystack:?} needle={needle:?} -> {found}"
         );
-        ExtCallOutcome::Value(i32::from(differs))
+        ExtCallOutcome::Value(i32::from(found))
     }
 
     /// Game category 18 index 4 (`sub_41A850`) appends a resolved string to a
@@ -14738,11 +16933,11 @@ impl ScriptRuntime {
         }
         let dst = args[0];
         let suffix = self
-            .resolve_script_string(args[1], assets, nls)
+            .resolve_file_or_dynamic_string(args[1], assets, nls)
             .unwrap_or_default();
         if is_dynamic_string_handle(dst) {
             let mut value = self
-                .resolve_script_string(dst, assets, nls)
+                .resolve_file_or_dynamic_string(dst, assets, nls)
                 .unwrap_or_default();
             value.push_str(&suffix);
             self.replace_dynamic_string(dst, value);
@@ -14783,7 +16978,7 @@ impl ScriptRuntime {
         }
         let dst = args[0];
         let mut value = self
-            .resolve_script_string(args[1], assets, nls)
+            .resolve_file_or_dynamic_string(args[1], assets, nls)
             .unwrap_or_default();
         let len = args[2];
         if len >= 0 {
@@ -14795,39 +16990,62 @@ impl ScriptRuntime {
         ExtCallOutcome::Value(1)
     }
 
-    /// Game category 18 index 5 (`sub_41A6B0`) is the native `strgetcf`
-    /// helper: pop string, offset, length; when length is zero return the byte
-    /// at offset, otherwise parse the digit-only substring as an integer.
+    /// Game category 18 index 5 (`sub_41A6B0` / `FH.exe 0x40DAB0`) is the
+    /// native `strgetcf` helper: pop string, offset, length.
+    ///
+    /// Legacy 9-arg `text_init` SoftPAL builds (`FH.exe 0x40DAB0`, identified
+    /// by `2:0 text_init` arity 9) use a 1-based start index (`sub ebp, 1`) and
+    /// parse the bounded substring with C `atoi`. Later 8-arg `text_init`
+    /// builds (both 2D `kiminago`/`Flyable CandyHeart` and modern 3D
+    /// `koikoro.exe 0x418D10` / `kizuna.exe 0x418060`) use 0-based byte
+    /// offsets, return the byte at offset when `len == 0`, and require an
+    /// all-digit slice when `len > 0`.
     fn ext_str_get_char_or_int(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
         let args = self.pop_ext_args(3);
         if args.len() != 3 {
             return ExtCallOutcome::Block;
         }
         let text = self
-            .resolve_script_string(args[0], assets, nls)
-            .or_else(|| self.resolve_resource_string(args[0], assets, nls))
+            .resolve_file_or_dynamic_string(args[0], assets, nls)
             .unwrap_or_default();
-        let offset = args[1].max(0) as usize;
+        let legacy_one_based = assets.script_arity(2, 0) == Some(9);
         let len = args[2].max(0) as usize;
         let bytes = text.as_bytes();
-        let value = if offset >= bytes.len() {
-            0
-        } else if len == 0 {
-            i32::from(bytes[offset])
-        } else {
-            let end = offset.saturating_add(len).min(bytes.len());
-            let slice = &bytes[offset..end];
-            if slice.iter().all(u8::is_ascii_digit) {
-                std::str::from_utf8(slice)
-                    .ok()
-                    .and_then(|slice| slice.parse::<i32>().ok())
-                    .unwrap_or(0)
+        let (offset, value) = if legacy_one_based {
+            if args[1] < 1 || len == 0 {
+                (0usize, 0)
             } else {
-                0
+                let offset = (args[1] - 1) as usize;
+                let value = if offset >= bytes.len() {
+                    0
+                } else {
+                    let end = offset.saturating_add(len).min(bytes.len());
+                    parse_c_atoi_ascii(&bytes[offset..end])
+                };
+                (offset, value)
             }
+        } else {
+            let offset = args[1].max(0) as usize;
+            let value = if offset >= bytes.len() {
+                0
+            } else if len == 0 {
+                i32::from(bytes[offset])
+            } else {
+                let end = offset.saturating_add(len).min(bytes.len());
+                let slice = &bytes[offset..end];
+                if slice.iter().all(u8::is_ascii_digit) {
+                    std::str::from_utf8(slice)
+                        .ok()
+                        .and_then(|slice| slice.parse::<i32>().ok())
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
+            };
+            (offset, value)
         };
         log::debug!(
-            "[trace-script] ext_0012_0005.strgetcf text={text:?} offset={offset} len={len} -> {value}"
+            "[trace-script] ext_0012_0005.strgetcf text={text:?} legacy_one_based={legacy_one_based} offset={offset} len={len} -> {value}"
         );
         ExtCallOutcome::Value(value)
     }
@@ -14846,8 +17064,7 @@ impl ScriptRuntime {
             return ExtCallOutcome::Block;
         }
         let name = self
-            .resolve_script_string(args[0], assets, nls)
-            .or_else(|| self.resolve_resource_string(args[0], assets, nls))
+            .resolve_file_or_dynamic_string(args[0], assets, nls)
             .unwrap_or_default();
         let exists = if name.is_empty() {
             false
@@ -14888,13 +17105,13 @@ impl ScriptRuntime {
             return ExtCallOutcome::Value(1);
         }
         let needle = self
-            .resolve_script_string(args[1], assets, nls)
+            .resolve_file_or_dynamic_string(args[1], assets, nls)
             .unwrap_or_default();
         let replacement = self
-            .resolve_script_string(args[2], assets, nls)
+            .resolve_file_or_dynamic_string(args[2], assets, nls)
             .unwrap_or_default();
         let mut value = self
-            .resolve_script_string(dst, assets, nls)
+            .resolve_file_or_dynamic_string(dst, assets, nls)
             .unwrap_or_default();
         if !needle.is_empty() {
             value = value.replacen(&needle, &replacement, 1);
@@ -14903,34 +17120,244 @@ impl ScriptRuntime {
         ExtCallOutcome::Value(1)
     }
 
-    /// Game category 18 index 40 (`sub_417E50`) clears an access/read flag by
-    /// id or resource name.  The portable save/access flag table is not fully
-    /// materialized yet, but the exact one-argument stack effect is required.
-    fn ext_access_clear(&mut self) -> ExtCallOutcome {
+    fn access_flag_key_for_name(name: &str) -> String {
+        let trimmed = name.trim();
+        let stem = trimmed
+            .rsplit_once('.')
+            .filter(|(_, ext)| !ext.contains(['/', '\\']))
+            .map(|(s, _)| s)
+            .unwrap_or(trimmed);
+        stem.to_ascii_uppercase()
+    }
+
+    pub(super) fn mark_resource_accessed(&mut self, value: i32, name: &str) {
+        if value != 0x0FFF_FFFF && !is_dynamic_string_handle(value) && value >= 0 {
+            let entry = self.access_updates.entry(value.to_string()).or_insert(0);
+            if *entry == 0 {
+                *entry = 3;
+            }
+        }
+        let key = Self::access_flag_key_for_name(name);
+        if !key.is_empty() {
+            let entry = self.access_updates.entry(key).or_insert(0);
+            if *entry == 0 {
+                *entry = 3;
+            }
+        }
+    }
+
+    /// Shared implementation for native 8-argument resource-access queries:
+    /// - `3:13` (`FH.exe 0x411440`, `single_bit = true`): returns `0`/`1`.
+    /// - `18:12` (`LeyLine.exe 0x4102A0`, `rorolog.exe 0x411280`,
+    ///   `yureaka_cn.exe 0x41FA60`, `single_bit = false`): ORs 2-bit flags
+    ///   (`bit 0 = seen`, `bit 1 = new`) across up to 8 non-sentinel IDs.
+    fn ext_is_access(
+        &mut self,
+        assets: &CoreAssets,
+        nls: Nls,
+        single_bit: bool,
+    ) -> ExtCallOutcome {
+        let args = self.pop_ext_args(8);
+        if args.len() != 8 {
+            return ExtCallOutcome::Block;
+        }
+        let mut combined = 0u8;
+        let mut any_valid = false;
+        for &id in &args {
+            if id == 0x0FFF_FFFF {
+                continue;
+            }
+            any_valid = true;
+            let mut explicit_flags: Option<u8> = None;
+            if !is_dynamic_string_handle(id) && id >= 0 {
+                if let Some(&flags) = self.access_updates.get(&id.to_string()) {
+                    explicit_flags = Some(explicit_flags.unwrap_or(0) | (flags & 3));
+                }
+            }
+            if let Some(name) = self.resolve_resource_string(id, assets, nls) {
+                let key = Self::access_flag_key_for_name(&name);
+                if let Some(&flags) = self.access_updates.get(&key) {
+                    explicit_flags = Some(explicit_flags.unwrap_or(0) | (flags & 3));
+                }
+            }
+            if let Some(flags) = explicit_flags {
+                combined |= flags;
+            } else if self.access_all_unlocked {
+                combined |= 3;
+            }
+        }
+        if !any_valid {
+            return ExtCallOutcome::Value(0);
+        }
+        let value = if single_bit {
+            i32::from(combined != 0)
+        } else {
+            i32::from(combined & 3)
+        };
+        ExtCallOutcome::Value(value)
+    }
+
+    /// Game category 18 index 12 is native 8-argument `is_access` across all
+    /// audited PAL 236..300 builds; retain the 1-argument `ext_string_length`
+    /// fallback only when a script or synthetic caller pushes a single string.
+    fn ext_is_access_or_strlen(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
+        let arity = assets.script_arity(18, 12);
+        if arity == Some(8) || (arity != Some(1) && self.stack.len() >= 8) {
+            return self.ext_is_access(assets, nls, false);
+        }
+        self.ext_string_length(assets, nls)
+    }
+
+    /// Game category 18 index 40 (`yureaka_cn.exe 0x41E5C0`) clears both 2-bit
+    /// access flags for the given numeric resource id or string name.
+    fn ext_access_clear(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
         let args = self.pop_ext_args(1);
-        if let Some(entry) = args.first() {
-            self.access_updates.remove(&entry.to_string());
+        let Some(&id) = args.first() else {
+            return ExtCallOutcome::Block;
+        };
+        if !is_dynamic_string_handle(id) && id >= 0 {
+            let key = id.to_string();
+            if self.access_all_unlocked {
+                self.access_updates.insert(key, 0);
+            } else {
+                self.access_updates.remove(&key);
+            }
+        }
+        if let Some(name) = self.resolve_resource_string(id, assets, nls) {
+            let key = Self::access_flag_key_for_name(&name);
+            if !key.is_empty() {
+                if self.access_all_unlocked {
+                    self.access_updates.insert(key, 0);
+                } else {
+                    self.access_updates.remove(&key);
+                }
+            }
         }
         ExtCallOutcome::Value(1)
     }
 
-    /// Game category 18 index 14 (`sub_417C20`) marks an access flag by string
-    /// resource or numeric id.  Native mutates packed bits in PAL task data; the
-    /// portable VM stores the resolved key so later save/history code can query
-    /// the same logical state.
+    /// Game category 18 index 14 (`yureaka_cn.exe 0x41E390`) clears bit 1
+    /// ("NEW" badge) on the 2-bit access entry for the given resource id or
+    /// name while preserving bit 0 ("seen").
     fn ext_update_access(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
         let args = self.pop_ext_args(1);
         if args.len() != 1 {
             return ExtCallOutcome::Block;
         }
-        let key = self
-            .resolve_script_string(args[0], assets, nls)
-            .or_else(|| self.resolve_resource_string(args[0], assets, nls))
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| args[0].to_string());
-        self.access_updates.insert(key.clone(), 1);
-        log::debug!("[trace-system] update_access key={key:?}");
+        let id = args[0];
+        if !is_dynamic_string_handle(id) && id >= 0 {
+            let key = id.to_string();
+            if let Some(slot) = self.access_updates.get_mut(&key) {
+                *slot &= !2;
+            } else if self.access_all_unlocked {
+                self.access_updates.insert(key, 1);
+            }
+        }
+        if let Some(name) = self
+            .resolve_resource_string(id, assets, nls)
+            .or_else(|| self.resolve_script_string(id, assets, nls))
+        {
+            let key = Self::access_flag_key_for_name(&name);
+            if !key.is_empty() {
+                if let Some(slot) = self.access_updates.get_mut(&key) {
+                    *slot &= !2;
+                } else if self.access_all_unlocked {
+                    self.access_updates.insert(key, 1);
+                }
+            }
+        }
+        log::debug!("[trace-system] update_access id={id}");
         ExtCallOutcome::Value(1)
+    }
+
+    /// Game category 18 index 50 (`get_save_folder(dst_dyn_str)`, `mekuiro.exe 0x417090`):
+    /// writes the relative save directory path into `dst_dyn_str` and returns `1`
+    /// when `dst_dyn_str` is a valid dynamic string handle (`0` otherwise).
+    fn ext_get_save_folder(&mut self) -> ExtCallOutcome {
+        let args = self.pop_ext_args(1);
+        let Some(&handle) = args.first() else {
+            return ExtCallOutcome::Block;
+        };
+        if is_dynamic_string_handle(handle) {
+            self.replace_dynamic_string(handle, "save".to_owned());
+            ExtCallOutcome::Value(1)
+        } else {
+            ExtCallOutcome::Value(0)
+        }
+    }
+
+    /// Game category 18 index 57 (`strcut(dyn_str, max_chars)`, `mekuiro.exe 0x418D00`):
+    /// returns the character count and truncates `dyn_str` if it exceeds `max_chars`.
+    fn ext_string_cut(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
+        let args = self.pop_ext_args(2);
+        if args.len() != 2 {
+            return ExtCallOutcome::Block;
+        }
+        let (handle, limit) = (args[0], args[1]);
+        if !is_dynamic_string_handle(handle) {
+            return ExtCallOutcome::Value(0);
+        }
+        let text = self
+            .resolve_script_string(handle, assets, nls)
+            .unwrap_or_default();
+        let char_count = text.chars().count() as i32;
+        if limit >= 0 && char_count > limit {
+            let truncated: String = text.chars().take(limit as usize).collect();
+            self.replace_dynamic_string(handle, truncated);
+        }
+        ExtCallOutcome::Value(char_count)
+    }
+
+    /// Game category 18 index 59 (`strcat(dst_dyn_str, src)`, `mekuiro.exe 0x419000`):
+    /// appends `resolve_script_string(src)` onto dynamic string `dst`.
+    fn ext_string_cat(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
+        let args = self.pop_ext_args(2);
+        if args.len() != 2 {
+            return ExtCallOutcome::Block;
+        }
+        if is_dynamic_string_handle(args[0]) {
+            let src = self
+                .resolve_script_string(args[1], assets, nls)
+                .unwrap_or_default();
+            self.append_dynamic_string(args[0], &src);
+        }
+        ExtCallOutcome::Continue
+    }
+
+    /// Game category 18 index 107 (`strlen(dyn_str)`, `mekuiro.exe 0x41BED0`):
+    /// returns the NLS-encoded byte length of a dynamic string handle (or `0`
+    /// if the operand is not a dynamic string handle).
+    fn ext_dynamic_strlen(&mut self, _assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
+        let args = self.pop_ext_args(1);
+        let Some(&handle) = args.first() else {
+            return ExtCallOutcome::Block;
+        };
+        let len = dynamic_string_index(handle)
+            .and_then(|idx| self.dynamic_strings.get(idx))
+            .map(|s| {
+                nls.encode(s)
+                    .map(|bytes| bytes.len() as i32)
+                    .unwrap_or(s.len() as i32)
+            })
+            .unwrap_or(0);
+        ExtCallOutcome::Value(len)
+    }
+
+    /// Game category 18 index 109 (`stricmp(a, b)`, `mekuiro.exe 0x41C000`):
+    /// ASCII case-insensitive equality check returning `0` when equal and `1`
+    /// when different.
+    fn ext_string_icmp(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
+        let args = self.pop_ext_args(2);
+        if args.len() != 2 {
+            return ExtCallOutcome::Block;
+        }
+        let a = self
+            .resolve_script_string(args[0], assets, nls)
+            .unwrap_or_default();
+        let b = self
+            .resolve_script_string(args[1], assets, nls)
+            .unwrap_or_default();
+        ExtCallOutcome::Value(i32::from(!a.eq_ignore_ascii_case(&b)))
     }
 
     /// Game category 18 index 15 (`sub_417BD0`) returns a PAL task-data value
@@ -14944,8 +17371,26 @@ impl ScriptRuntime {
 
     /// Native 18:17 returns embedded engine metadata and consumes no VM args
     /// (MAJOKOI 0x4110A0 -> 0x430B70 -> destination writer 0x431460).
+    /// When multiple EXEs coexist (e.g. original + localized) or the native EXE
+    /// is DRM-packed so plaintext `/**/` metadata is unavailable, resolve the
+    /// compiler-emitted `NE reg, expected -> JZ -> HALT` product guard against
+    /// the candidate EXE values (or directly when no plaintext EXE record exists).
     fn ext_native_product_value(&mut self, assets: &CoreAssets) -> ExtCallOutcome {
-        ExtCallOutcome::Value(assets.native_product_value.unwrap_or(0))
+        if let Some(value) = assets.native_product_value {
+            return ExtCallOutcome::Value(value);
+        }
+        if let Some(raw_operand) = assets.script_product_guard_operand(self.pc as usize) {
+            if let Ok(expected) =
+                self.eval_operand(Operand::decode(raw_operand), &assets.mem_dat.bytes)
+            {
+                if assets.native_product_candidates.is_empty()
+                    || assets.native_product_candidates.contains(&expected)
+                {
+                    return ExtCallOutcome::Value(expected);
+                }
+            }
+        }
+        ExtCallOutcome::Value(0)
     }
 
     /// Game category 18 index 28 (`sub_417A50`) starts the native background
@@ -15516,6 +17961,22 @@ impl ScriptRuntime {
         args
     }
 
+    fn resolve_file_or_dynamic_string(
+        &self,
+        value: i32,
+        assets: &CoreAssets,
+        nls: Nls,
+    ) -> Option<String> {
+        if value == 0x0FFF_FFFF {
+            return Some(String::new());
+        }
+        if let Some(index) = dynamic_string_index(value) {
+            return self.dynamic_strings.get(index).cloned();
+        }
+        read_file_slot_raw(&assets.file_dat.bytes, value, nls, assets.file_dat_layout)
+            .or_else(|| self.resolve_script_string(value, assets, nls))
+    }
+
     fn resolve_script_string(&self, value: i32, assets: &CoreAssets, nls: Nls) -> Option<String> {
         if value == 0x0FFF_FFFF {
             return Some(String::new());
@@ -15524,14 +17985,22 @@ impl ScriptRuntime {
             return self.dynamic_strings.get(index).cloned();
         }
         let offset = value.try_into().ok()?;
+        if let Some(overridden) = assets.text_overlay.resolve(offset, &assets.text_dat.bytes) {
+            return Some(overridden);
+        }
+        let text_nls = if assets.text_overlay.fallback_base_sjis() {
+            Nls::ShiftJis
+        } else {
+            nls
+        };
         read_text_record_string(
             &assets.text_dat.bytes,
             offset,
-            nls,
+            text_nls,
             assets.text_dat_multilingual,
         )
         .map(|text| select_text_field(text, self.text_lang, assets.text_dat_multilingual))
-        .or_else(|| read_c_string(&assets.text_dat.bytes, offset, nls))
+        .or_else(|| read_c_string(&assets.text_dat.bytes, offset, text_nls))
         .or_else(|| read_c_string(&assets.file_dat.bytes, offset, nls))
     }
 
@@ -15624,6 +18093,17 @@ impl ScriptRuntime {
             self.dynamic_strings.resize(index + 1, String::new());
         }
         self.dynamic_strings[index] = value;
+        true
+    }
+
+    pub(super) fn append_dynamic_string(&mut self, handle: i32, suffix: &str) -> bool {
+        let Some(index) = dynamic_string_index(handle) else {
+            return false;
+        };
+        if index >= self.dynamic_strings.len() {
+            self.dynamic_strings.resize(index + 1, String::new());
+        }
+        self.dynamic_strings[index].push_str(suffix);
         true
     }
 
@@ -16042,11 +18522,10 @@ impl ScriptRuntime {
     }
 
     fn logical_size(&self) -> (u32, u32) {
-        ini_graphics_size(
-            self.system_ini.as_ref(),
-            FrameScene::PAL_DEFAULT_WIDTH,
-            FrameScene::PAL_DEFAULT_HEIGHT,
-        )
+        let (fb_width, fb_height) = self
+            .fallback_logical_size
+            .unwrap_or((FrameScene::PAL_DEFAULT_WIDTH, FrameScene::PAL_DEFAULT_HEIGHT));
+        ini_graphics_size(self.system_ini.as_ref(), fb_width, fb_height)
     }
 }
 
@@ -16074,7 +18553,7 @@ const AUDIO_EXTENSIONS: &[&str] = &[
 // MP4 branch is incomplete and does not establish release-build support.
 
 fn place_sprite(
-    arg_count: usize,
+    direct_coords: bool,
     raw_x: i32,
     raw_y: i32,
     raw_z: i32,
@@ -16088,13 +18567,12 @@ fn place_sprite(
     if raw_x == 0xFFFF && raw_y == 0xFFFF {
         return (default_x, default_y, raw_z);
     }
-    if arg_count >= 5 {
-        // VmExtcall_SpSetEx @ 0x429350 multiplies script-space x/y by 1.5
-        // when running the native 1920x1080 build.  The portable runtime uses
-        // the configured logical stage instead of hard-coding 1920x1080:
-        // script coordinates are authored against 1280x720, then scaled into
-        // the active PAL logical coordinate space.  0xFFFF/0xFFFF is handled
-        // above as the "use resource default position" sentinel.
+    if direct_coords {
+        // VmExtcall_SpSetEx @ 0x429350 multiplies 1280x720 script-space x/y by
+        // 1.5 only on 1920x1080 FHD builds. All other builds author coordinates
+        // directly in their configured logical stage (800x600, 960x600,
+        // 1280x720). 0xFFFF/0xFFFF is handled above as the resource default
+        // position sentinel.
         return (
             scale_script_x(raw_x, logical_width),
             scale_script_y(raw_y, logical_height),
@@ -16109,7 +18587,7 @@ fn place_sprite(
 }
 
 fn native_place_sprite(
-    arg_count: usize,
+    direct_coords: bool,
     raw_x: i32,
     raw_y: i32,
     raw_z: i32,
@@ -16134,14 +18612,15 @@ fn native_place_sprite(
             raw_z as f32,
         );
     }
-    if arg_count >= 5 {
-        let mut x = raw_x;
-        let mut y = raw_y;
-        if x <= 4096 {
-            x = ((x as f32) * 1.5) as i32;
-            y = ((y as f32) * 1.5) as i32;
+    if direct_coords {
+        if raw_x > 4096 {
+            return (raw_x as f32, raw_y as f32, raw_z as f32);
         }
-        return (x as f32, y as f32, raw_z as f32);
+        return (
+            unproject_script_x(scale_script_x(raw_x, logical_width), logical_width),
+            unproject_script_y(scale_script_y(raw_y, logical_height), logical_height),
+            raw_z as f32,
+        );
     }
     // The portable wrapper normalizes positions to 1920x1080 internally.
     // Native helpers use each build's stage and unscaled source dimensions:
@@ -16178,32 +18657,52 @@ fn render_from_native_wrapper(
     (x, y, visual.native_z, scale)
 }
 
-fn native_delta_for_visual(visual: GameSpriteWrapperVisual, x: i32, y: i32) -> (f32, f32) {
+fn native_delta_for_visual(
+    visual: GameSpriteWrapperVisual,
+    x: i32,
+    y: i32,
+    logical_width: u32,
+    logical_height: u32,
+) -> (f32, f32) {
     if visual.project_native_draw {
         (x as f32, y as f32)
     } else {
-        (native_delta_x(x), native_delta_y(y))
+        (
+            native_delta_x(x, logical_width),
+            native_delta_y(y, logical_height),
+        )
     }
 }
 
 fn scale_script_x(value: i32, logical_width: u32) -> i32 {
-    if value > 4096 {
+    if value > 4096 || logical_width != 1920 {
         return value;
     }
-    ((value as f32) * (logical_width as f32 / 1280.0)) as i32
+    ((value as f32) * 1.5) as i32
 }
 
 fn scale_script_y(value: i32, logical_height: u32) -> i32 {
-    if value > 4096 {
+    if value > 4096 || logical_height != 1080 {
         return value;
     }
-    ((value as f32) * (logical_height as f32 / 720.0)) as i32
+    ((value as f32) * 1.5) as i32
 }
 
 fn logical_place_sprite_mode_x(mode: i32, width: u32, logical_width: u32) -> i32 {
     let width = width as i32;
     let logical_width = logical_width as i32;
-    if mode < 0 {
+    if logical_width <= 800 {
+        // 4:3 SoftPAL builds (FH.exe 0x40E600) divide the stage into 8 slices
+        // across modes 1..=9 (mode 5 = center), with <=0 offscreen left and
+        // >=10 offscreen right.
+        if mode <= 0 {
+            -width
+        } else if mode >= 10 {
+            logical_width
+        } else {
+            (logical_width / 8).saturating_mul(mode - 1) - width / 2
+        }
+    } else if mode < 0 {
         -width
     } else if mode <= 20 {
         logical_width.saturating_mul(mode) / 20 - width / 2
@@ -16232,12 +18731,12 @@ fn unproject_script_y(value: i32, logical_height: u32) -> f32 {
     value as f32 * 1080.0 / logical_height.max(1) as f32
 }
 
-fn native_delta_x(value: i32) -> f32 {
-    ((value as f32) * 1.5) as i32 as f32
+fn native_delta_x(value: i32, logical_width: u32) -> f32 {
+    unproject_script_x(scale_script_x(value, logical_width), logical_width)
 }
 
-fn native_delta_y(value: i32) -> f32 {
-    ((value as f32) * 1.5) as i32 as f32
+fn native_delta_y(value: i32, logical_height: u32) -> f32 {
+    unproject_script_y(scale_script_y(value, logical_height), logical_height)
 }
 
 fn open_resource_variant(
@@ -16313,30 +18812,35 @@ fn parse_solid_color_name_argb(name: &str) -> Option<(u8, u8, u8, u8)> {
         return Some((255, 255, 255, 255));
     }
     let hex = name.strip_prefix('#')?;
-    let normalized;
-    let hex = match hex.len() {
-        6 | 8 => hex,
-        7 => {
-            normalized = format!("0{hex}");
-            normalized.as_str()
-        }
-        _ => return None,
-    };
-    let raw = u32::from_str_radix(hex, 16).ok()?;
-    Some(match hex.len() {
-        6 => (
+    if !(6..=16).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    // Native SoftPAL (`sub_44E370`) shifts each hex nibble into a 32-bit ARGB
+    // accumulator so 9-digit entries such as `#F00FF0000` (used for transparent
+    // save canvases in GRAPHIC.DAT) wrap cleanly to `0x00FF0000`.
+    let raw = hex.bytes().fold(0_u32, |acc, byte| {
+        let nibble = match byte {
+            b'0'..=b'9' => u32::from(byte - b'0'),
+            b'a'..=b'f' => u32::from(byte - b'a' + 10),
+            b'A'..=b'F' => u32::from(byte - b'A' + 10),
+            _ => 0,
+        };
+        (acc << 4) | nibble
+    });
+    Some(if hex.len() == 6 {
+        (
             255,
             ((raw >> 16) & 0xFF) as u8,
             ((raw >> 8) & 0xFF) as u8,
             (raw & 0xFF) as u8,
-        ),
-        8 => (
+        )
+    } else {
+        (
             ((raw >> 24) & 0xFF) as u8,
             ((raw >> 16) & 0xFF) as u8,
             ((raw >> 8) & 0xFF) as u8,
             (raw & 0xFF) as u8,
-        ),
-        _ => return None,
+        )
     })
 }
 
@@ -16392,6 +18896,73 @@ fn portable_system_mem_path(root: &Path) -> PathBuf {
 
 fn portable_read_lines_path(root: &Path) -> PathBuf {
     portable_save_dir(root).join("read_lines.bin")
+}
+
+fn portable_access_flags_path(root: &Path) -> PathBuf {
+    portable_save_dir(root).join("access.bin")
+}
+
+const PORTABLE_ACCESS_FLAGS_MAGIC: &[u8; 8] = b"SENAACC1";
+const PORTABLE_ACCESS_FLAGS_VERSION: u32 = 1;
+
+fn encode_portable_access_flags(
+    all_unlocked: bool,
+    entries: &BTreeMap<String, u8>,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(20 + entries.len() * 24);
+    bytes.extend_from_slice(PORTABLE_ACCESS_FLAGS_MAGIC);
+    bytes.extend_from_slice(&PORTABLE_ACCESS_FLAGS_VERSION.to_le_bytes());
+    bytes.push(u8::from(all_unlocked));
+    bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (key, &flags) in entries {
+        let key_bytes = key.as_bytes();
+        bytes.extend_from_slice(&(key_bytes.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(key_bytes);
+        bytes.push(flags & 3);
+    }
+    bytes
+}
+
+fn decode_portable_access_flags(bytes: &[u8]) -> std::io::Result<(bool, BTreeMap<String, u8>)> {
+    if bytes.len() < 17 || &bytes[..8] != PORTABLE_ACCESS_FLAGS_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad SENAACC1 header",
+        ));
+    }
+    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if version != PORTABLE_ACCESS_FLAGS_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsupported SENAACC1 version {version}"),
+        ));
+    }
+    let all_unlocked = bytes[12] != 0;
+    let count = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
+    let mut pos = 17usize;
+    let mut entries = BTreeMap::new();
+    for _ in 0..count {
+        if pos + 4 > bytes.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated SENAACC1 key length",
+            ));
+        }
+        let key_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + key_len + 1 > bytes.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated SENAACC1 entry",
+            ));
+        }
+        let key = String::from_utf8_lossy(&bytes[pos..pos + key_len]).into_owned();
+        pos += key_len;
+        let flags = bytes[pos] & 3;
+        pos += 1;
+        entries.insert(key, flags);
+    }
+    Ok((all_unlocked, entries))
 }
 
 const PORTABLE_READ_LINES_MAGIC: &[u8; 8] = b"SENARLIN";
@@ -17474,6 +20045,74 @@ fn format_save_day(modified: SystemTime, format_mode: i32) -> String {
     format!("{date} ({week})")
 }
 
+fn parse_c_atoi_ascii(bytes: &[u8]) -> i32 {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut negative = false;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            negative = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    let start = i;
+    let mut acc: i64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        acc = acc.saturating_mul(10).saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if i == start {
+        return 0;
+    }
+    let signed = if negative { -acc } else { acc };
+    signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+fn sprite_overlaps_rect(
+    sprite: &crate::sprite::PalSprite,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> bool {
+    if !sprite.visible || width == 0 || height == 0 {
+        return false;
+    }
+    let sw = sprite.source_rect.width();
+    let sh = sprite.source_rect.height();
+    if sw <= 0 || sh <= 0 {
+        return false;
+    }
+    let pos = sprite.effective_position();
+    let sx0 = i64::from(pos.x);
+    let sy0 = i64::from(pos.y);
+    let sx1 = sx0 + i64::from(sw);
+    let sy1 = sy0 + i64::from(sh);
+    let rx0 = i64::from(x);
+    let ry0 = i64::from(y);
+    let rx1 = rx0 + i64::from(width);
+    let ry1 = ry0 + i64::from(height);
+    sx0 < rx1 && rx0 < sx1 && sy0 < ry1 && ry0 < sy1
+}
+
+fn sprite_encloses_point(sprite: &crate::sprite::PalSprite, x: i32, y: i32) -> bool {
+    let width = sprite.source_rect.width();
+    let height = sprite.source_rect.height();
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let pos = sprite.effective_position();
+    let margin = 16;
+    x >= pos.x.saturating_sub(margin)
+        && x <= pos.x.saturating_add(width).saturating_add(margin)
+        && y >= pos.y.saturating_sub(margin)
+        && y <= pos.y.saturating_add(height).saturating_add(margin)
+}
+
 fn centered_adv_name_y(rgba: &[u8], width: u32, plate_y: i32, plate_height: i32) -> Option<i32> {
     if plate_height <= 0 {
         return None;
@@ -17641,6 +20280,7 @@ fn measure_wrapped_text(
 ) -> (u32, u32, Vec<String>) {
     let lines = wrap_text_lines(font, text, max_width);
     let line_gap = (u32::from(font.font_size()).max(12) / 4).max(4);
+    let (pad_x, pad_y) = font.raster_padding();
     let mut width = 1_u32;
     let mut height = 0_u32;
     for (index, line) in lines.iter().enumerate() {
@@ -17651,7 +20291,11 @@ fn measure_wrapped_text(
         }
         height = height.saturating_add(line_height.max(1));
     }
-    (width, height.max(1), lines)
+    (
+        width.saturating_add(pad_x).max(1),
+        height.saturating_add(pad_y).max(1),
+        lines,
+    )
 }
 
 /// Rasterize every wrapped line once into a single text block and record the
@@ -17663,12 +20307,12 @@ fn rasterize_text_block_with_layout(
     height: u32,
 ) -> (u32, u32, Vec<u8>, Vec<AdvTextLineLayout>) {
     let line_gap = (u32::from(font.font_size()).max(12) / 4).max(4);
-    let width = width.max(1);
-    let height = height.max(1);
-    let mut rgba = vec![0_u8; (width * height * 4) as usize];
+    let mut width = width.max(1);
+    let mut height = height.max(1);
     let mut y = 0_u32;
     let mut char_start = 0_usize;
     let mut layouts = Vec::with_capacity(lines.len());
+    let mut rasters = Vec::with_capacity(lines.len());
     for (index, line) in lines.iter().enumerate() {
         if index > 0 {
             y = y.saturating_add(line_gap);
@@ -17682,6 +20326,32 @@ fn rasterize_text_block_with_layout(
         } else {
             font.rasterize(line)
         };
+        width = width.max(line_width);
+        height = height.max(line_y.saturating_add(line_height));
+        let mut char_x = Vec::with_capacity(char_count + 1);
+        char_x.push(0);
+        let mut prefix_len = 0;
+        for (unit, visible) in units {
+            prefix_len += unit.len();
+            if visible {
+                char_x.push(font.measure(&line[..prefix_len]).0);
+            }
+        }
+        let line_advance = layout_height.max(1);
+        let render_height = line_height.max(line_advance);
+        layouts.push(AdvTextLineLayout {
+            y: line_y,
+            height: render_height,
+            char_start,
+            char_count,
+            char_x,
+        });
+        rasters.push((line_y, line_width, line_height, line_rgba));
+        char_start += char_count;
+        y = y.saturating_add(line_advance);
+    }
+    let mut rgba = vec![0_u8; (width * height * 4) as usize];
+    for (line_y, line_width, line_height, line_rgba) in rasters {
         for sy in 0..line_height {
             for sx in 0..line_width {
                 let si = ((sy * line_width + sx) * 4) as usize;
@@ -17700,25 +20370,6 @@ fn rasterize_text_block_with_layout(
                 alpha_blend_rgba(&mut rgba[di..di + 4], src);
             }
         }
-        let mut char_x = Vec::with_capacity(char_count + 1);
-        char_x.push(0);
-        let mut prefix_len = 0;
-        for (unit, visible) in units {
-            prefix_len += unit.len();
-            if visible {
-                char_x.push(font.measure(&line[..prefix_len]).0);
-            }
-        }
-        let advance = layout_height.max(line_height).max(1);
-        layouts.push(AdvTextLineLayout {
-            y: line_y,
-            height: advance,
-            char_start,
-            char_count,
-            char_x,
-        });
-        char_start += char_count;
-        y = y.saturating_add(advance);
     }
     (width, height, rgba, layouts)
 }
@@ -18163,7 +20814,12 @@ fn read_c_string(bytes: &[u8], offset: usize, nls: Nls) -> Option<String> {
     if end == offset {
         return Some(String::new());
     }
-    nls.decode(&bytes[offset..end]).ok()
+    let slice = &bytes[offset..end];
+    match nls.decode(slice) {
+        Ok(text) => Some(text),
+        Err(_) if nls == Nls::Utf8 => Nls::ShiftJis.decode(slice).ok(),
+        Err(_) => None,
+    }
 }
 
 fn read_padded_c_string(bytes: &[u8], mut offset: usize, nls: Nls) -> Option<String> {
@@ -18172,6 +20828,26 @@ fn read_padded_c_string(bytes: &[u8], mut offset: usize, nls: Nls) -> Option<Str
         offset += 1;
     }
     read_c_string(bytes, offset, nls).filter(|value| is_plausible_resource_name(value))
+}
+
+fn read_file_slot_raw(
+    bytes: &[u8],
+    value: i32,
+    nls: Nls,
+    layout: FileDatLayout,
+) -> Option<String> {
+    if !(bytes.starts_with(b"$FILE_LIST__") || bytes.starts_with(b"_FILE_LIST__")) {
+        return None;
+    }
+    let index: usize = value.try_into().ok()?;
+    let offset = layout.base.checked_add(index.checked_mul(layout.stride)?)?;
+    let end = offset.checked_add(layout.stride)?;
+    let slot = bytes.get(offset..end)?;
+    if layout.utf16 {
+        read_utf16_c_string(slot, 0)
+    } else {
+        read_c_string(slot, 0, nls)
+    }
 }
 
 fn read_file_slot_string(
@@ -19110,12 +21786,12 @@ mod tests {
     #[test]
     fn pgd_default_offsets_use_native_stage_coordinates() {
         let (x, y, z) =
-            native_place_sprite(5, 0xFFFF, 0xFFFF, 70, 464, 144, 408, 288, 1280, 720);
+            native_place_sprite(true, 0xFFFF, 0xFFFF, 70, 464, 144, 408, 288, 1280, 720);
         assert_eq!((x, y, z), (612.0, 432.0, 70.0));
         // The FHD releases author the same artwork and its default offsets in
         // their own 1920x1080 stage, so there the offsets are already native.
         let (x, y, z) =
-            native_place_sprite(5, 0xFFFF, 0xFFFF, 70, 634, 208, 627, 370, 1920, 1080);
+            native_place_sprite(true, 0xFFFF, 0xFFFF, 70, 634, 208, 627, 370, 1920, 1080);
         assert_eq!((x, y, z), (627.0, 370.0, 70.0));
     }
 
@@ -19158,6 +21834,62 @@ mod tests {
         assert_eq!(runtime.temp_mem[0], 448);
         assert_eq!(runtime.temp_mem[1], 376);
         assert_eq!(runtime.stack, [99]);
+    }
+
+    #[test]
+    fn button_click_handles_legacy_zero_flag_and_same_frame_release_mode_click() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let mut sprites = SpriteSystem::new();
+        let handle = sprites
+            .create_rgba_sprite(100, 40, vec![255; 100 * 40 * 4], PalVec3::new(10, 10, 0), 0, "btn")
+            .unwrap();
+        runtime.game_buttons.insert(
+            (1, 0),
+            GameButtonEntry {
+                registration_order: 0,
+                native_flags: 0,
+                hover_callbacks: [None; 2],
+                handle,
+                name: "legacy".to_owned(),
+                visible: true,
+                enabled: true,
+                locked: false,
+                toggle: 0,
+                alpha: 255,
+                slider_offset: 0,
+                base_position: [10, 10],
+                slider_position: [0; 2],
+                hit_rect: None,
+                gosub_point: Some(42),
+                anim_resource: None,
+                anim_play_flag: 0,
+            },
+        );
+
+        let mut input = PalInputState::new();
+        input.set_coordinate_space(1280, 720, 1280, 720);
+        input.handle_input_event(&crate::event::InputEvent::CursorMoved { x: 50.0, y: 25.0 });
+        input.handle_input_event(&crate::event::InputEvent::MouseInput {
+            button: crate::event::MouseButton::Left,
+            pressed: true,
+        });
+        input.handle_input_event(&crate::event::InputEvent::MouseInput {
+            button: crate::event::MouseButton::Left,
+            pressed: false,
+        });
+
+        // Legacy flag=0 button triggers on left push even when press+release occur in one frame.
+        let outcome = runtime.update_button_input_state_with_audio(&mut sprites, &input, None);
+        assert!(outcome.consumed_mouse_capture);
+        assert!(runtime.pending_button_reactions.contains_key(&1));
+
+        // Same-frame press+release also triggers when button_release_mode (8:36) is active.
+        runtime.pending_button_reactions.clear();
+        runtime.button_release_mode = true;
+        runtime.game_buttons.get_mut(&(1, 0)).unwrap().native_flags = 1;
+        let outcome = runtime.update_button_input_state_with_audio(&mut sprites, &input, None);
+        assert!(outcome.consumed_mouse_capture);
+        assert!(runtime.pending_button_reactions.contains_key(&1));
     }
 
     #[test]
@@ -19284,12 +22016,14 @@ mod tests {
             script: empty_asset("Script.src"),
             file_dat: empty_asset("File.dat"),
             text_dat: empty_asset("Text.dat"),
+            text_overlay: Default::default(),
             mem_dat: empty_asset("Mem.dat"),
             point_dat: empty_asset("Point.dat"),
             graphic_dat: None,
             text_dat_multilingual: false,
             file_dat_layout: FileDatLayout::default(),
             native_product_value: None,
+            native_product_candidates: Vec::new(),
             movie_play_argument_count: 2,
             window_title_argument_count: 2,
         script_check_value: 0,
@@ -19299,6 +22033,7 @@ mod tests {
             registered_softpal: false,
             point_table: points.clone(),
             graphic_index: None,
+            script_extcall_arities: std::collections::BTreeMap::new(),
         };
         let mut runtime = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
         runtime.stack.push(42);
@@ -19469,12 +22204,14 @@ mod tests {
             script: empty_asset("Script.src"),
             file_dat: empty_asset("File.dat"),
             text_dat: empty_asset("Text.dat"),
+            text_overlay: Default::default(),
             mem_dat: empty_asset("Mem.dat"),
             point_dat: empty_asset("Point.dat"),
             graphic_dat: None,
             text_dat_multilingual: multilingual,
             file_dat_layout: FileDatLayout::default(),
             native_product_value: None,
+            native_product_candidates: Vec::new(),
             movie_play_argument_count: 2,
             window_title_argument_count: 2,
         script_check_value: 0,
@@ -19484,6 +22221,7 @@ mod tests {
             registered_softpal: false,
             point_table: points.clone(),
             graphic_index: None,
+            script_extcall_arities: std::collections::BTreeMap::new(),
         };
         (assets, points)
     }
@@ -20361,6 +23099,8 @@ mod tests {
         scene.clear_color = [1.0, 0.0, 0.0, 1.0];
         runtime.set_presented_save_scene(scene);
         runtime.capture_thumbnail(&SpriteSystem::new());
+        assert!(runtime.save_state.pending_thumbnail_scene.is_some());
+        runtime.materialize_pending_thumbnail();
         assert!(!runtime.save_state.thumbnail_pixels.is_empty());
         assert!(runtime.save_state.thumbnail_pixels.chunks_exact(4).all(|pixel| pixel == [255,0,0,255]));
     }
@@ -20832,6 +23572,7 @@ mod tests {
                     path: PathBuf::from("Text.dat"),
                 },
             },
+            text_overlay: Default::default(),
             mem_dat: LoadedAsset {
                 name: "Mem.dat".to_owned(),
                 bytes: Vec::new(),
@@ -20850,6 +23591,7 @@ mod tests {
             text_dat_multilingual: false,
             file_dat_layout: FileDatLayout::default(),
             native_product_value: None,
+            native_product_candidates: Vec::new(),
             movie_play_argument_count: 2,
             window_title_argument_count: 2,
         script_check_value: 0,
@@ -20859,6 +23601,7 @@ mod tests {
             registered_softpal: false,
             point_table: PointTable::parse(&[]).expect("empty Point.dat should parse"),
             graphic_index: None,
+            script_extcall_arities: std::collections::BTreeMap::new(),
         };
 
         let snapshot = runtime
@@ -21148,5 +23891,1550 @@ mod tests {
             "the extcall-loaded save must replay its BGM"
         );
         let _ = std::fs::remove_file(original_save_path(&root, slot));
+    }
+
+    #[test]
+    fn list_stack_extcalls_operate_directly_on_vm_call_stack() {
+        let mut point_bytes = b"$POINT_LIST_****".to_vec();
+        point_bytes.extend_from_slice(&0x0010u32.to_le_bytes());
+        point_bytes.extend_from_slice(&0x0120u32.to_le_bytes());
+        point_bytes.extend_from_slice(&0x0240u32.to_le_bytes());
+        let points = PointTable::parse(&point_bytes).expect("parse point table");
+
+        let mut runtime = ScriptRuntime::boot(0x0010, ScriptRuntimeConfig::default());
+        runtime.call_stack = vec![0x0080, 0x0090];
+
+        assert!(matches!(
+            runtime.dispatch_font_system_stub(53, None, Some(&points), None),
+            ExtCallOutcome::Value(2)
+        ));
+
+        // 9:24(1) pops the top return address (e.g. a title/menu wait loop).
+        runtime.stack.push(1);
+        assert!(matches!(
+            runtime.dispatch_font_system_stub(24, None, Some(&points), None),
+            ExtCallOutcome::Value(1)
+        ));
+        assert_eq!(runtime.call_stack, vec![0x0080]);
+
+        // 9:23(point_id) resolves the point and pushes its target PC onto call_stack.
+        let expected_pc = points
+            .resolve_target_pc(2)
+            .expect("resolve point 2")
+            .expect("point 2 target");
+        runtime.stack.push(2);
+        assert!(matches!(
+            runtime.dispatch_font_system_stub(23, None, Some(&points), None),
+            ExtCallOutcome::Value(1)
+        ));
+        assert_eq!(runtime.call_stack, vec![0x0080, expected_pc]);
+        assert!(matches!(
+            runtime.dispatch_font_system_stub(53, None, Some(&points), None),
+            ExtCallOutcome::Value(2)
+        ));
+    }
+
+    #[test]
+    fn completed_button_click_reaction_does_not_requeue_hover_enter_in_same_frame() {
+        let mut runtime = ScriptRuntime::boot(0x0010, ScriptRuntimeConfig::default());
+        let mut sprites = SpriteSystem::new();
+        let handle = sprites
+            .create_rgba_sprite(
+                32,
+                16,
+                vec![255; 32 * 16 * 4],
+                PalVec3::new(10, 10, 0),
+                10,
+                "BTN",
+            )
+            .expect("create button sprite");
+        runtime.game_buttons.insert(
+            (1, 0),
+            GameButtonEntry {
+                registration_order: 0,
+                native_flags: 0,
+                hover_callbacks: [Some(1005), Some(1006)],
+                handle,
+                name: "BTN".to_string(),
+                visible: true,
+                enabled: true,
+                locked: false,
+                toggle: 0,
+                alpha: 255,
+                slider_offset: 0,
+                base_position: [10, 10],
+                slider_position: [0, 0],
+                hit_rect: None,
+                gosub_point: Some(1018),
+                anim_resource: None,
+                anim_play_flag: 0,
+            },
+        );
+        runtime.button_callback_hover.insert(1, 0);
+        runtime.pending_button_reactions.insert(
+            1,
+            PendingButtonReaction {
+                index: 0,
+                synthetic: false,
+            },
+        );
+
+        let mut input = PalInputState::new();
+        input.begin_frame();
+        input.handle_input_event(&crate::event::InputEvent::CursorMoved { x: 20.0, y: 18.0 });
+        let outcome = runtime.poll_button_input_state(&mut sprites, &input, None);
+        assert!(outcome.consumed_push_edge);
+        assert!(outcome.callback_queued);
+        // Only hover-leave (1006) followed by click (1018) may be queued — never
+        // a same-frame hover-enter (1005) appended behind the click handler.
+        assert_eq!(
+            runtime.pending_gosub_points.iter().copied().collect::<Vec<_>>(),
+            vec![1006, 1018]
+        );
+    }
+
+    #[test]
+    fn category_two_text_extcalls_adapt_to_script_observed_arities() {
+        let (mut assets, _) = empty_core_assets(false);
+        assets.script_extcall_arities.insert((2, 0), 9);
+        assets.script_extcall_arities.insert((2, 16), 3);
+        assets.script_extcall_arities.insert((2, 17), 3);
+        assets.script_extcall_arities.insert((2, 18), 4);
+        assets.script_extcall_arities.insert((2, 20), 3);
+
+        let mut runtime = ScriptRuntime::boot(0x0010, ScriptRuntimeConfig::default());
+        // 9-arg 2:0 in push order: [mode, color, x, y, w, h, aux, line_h, font_size]
+        for v in [8, 0x00ff_ffff, 445, 182, 90, 528, 474, 187, 21] {
+            runtime.stack.push(v);
+        }
+        assert!(matches!(
+            runtime.dispatch_text_stub(0, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        ));
+        assert!(runtime.stack.is_empty());
+        assert_eq!(runtime.text_state.mode, 8);
+        assert_eq!(runtime.text_state.init_args, [8, 445, 182, 90, 528, 474, 187, 21]);
+
+        // 3-arg 2:16 / 2:17 and 4-arg 2:18 must keep the stack balanced and display text.
+        for (idx, pushed, expected_text) in [
+            (16u16, vec![100, 101, -1], 100),
+            (17u16, vec![200, 201, -1], 200),
+            (18u16, vec![500, 300, 301, -1], 300),
+        ] {
+            for v in pushed {
+                runtime.stack.push(v);
+            }
+            assert!(matches!(
+                runtime.dispatch_text_stub(idx, &assets, Nls::ShiftJis, None, None),
+                ExtCallOutcome::Wait { value: 1, .. }
+            ));
+            assert!(runtime.stack.is_empty(), "stack leaked on 2:{idx}");
+            assert_eq!(runtime.text_state.last_text_value, expected_text);
+        }
+        // 3-arg 2:20 (`set_history`) records backlog without touching visible text or waiting.
+        let records_before = runtime.history_state.records.len();
+        for v in [400, 401, 402] {
+            runtime.stack.push(v);
+        }
+        assert_eq!(
+            runtime.dispatch_text_stub(20, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        assert!(runtime.stack.is_empty(), "stack leaked on 2:20");
+        assert_eq!(runtime.text_state.last_text_value, 300);
+        assert_eq!(runtime.history_state.records.len(), records_before + 1);
+        assert_eq!(runtime.history_state.records.last().unwrap()[1..4], [400, 401, 402]);
+    }
+
+    #[cfg(feature = "host-audio")]
+    #[test]
+    fn set_history_three_arg_records_backlog_without_display_voice_or_wait() {
+        let root = std::env::temp_dir().join(format!(
+            "sena_set_history_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 1600).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&1600u32.to_le_bytes());
+        wav.extend(std::iter::repeat_n(0u8, 1600));
+        std::fs::write(root.join("prologue_vo.wav"), &wav).unwrap();
+
+        let mut resources = ResourceManager::new(&root, Nls::ShiftJis);
+        let mut audio = AudioSystem::new(AudioConfig { enabled: true }).unwrap();
+        let (mut assets, _) = empty_core_assets(false);
+        assets.script_extcall_arities.insert((2, 20), 3);
+        assets.script_extcall_arities.insert((2, 18), 4);
+        assets.script_extcall_arities.insert((2, 19), 4);
+
+        let mut runtime = ScriptRuntime::boot(0x0010, ScriptRuntimeConfig::default());
+        assert!(!runtime.text_state.visible);
+        let voice = runtime.store_dynamic_string("prologue_vo".into());
+        runtime.stack.extend([1234, 5678, voice]);
+        assert_eq!(
+            runtime.dispatch_text_stub(
+                20,
+                &assets,
+                Nls::ShiftJis,
+                Some(&mut resources),
+                Some(&mut audio)
+            ),
+            ExtCallOutcome::Value(1)
+        );
+        assert!(runtime.stack.is_empty());
+        assert!(!runtime.text_state.visible, "set_history must not show the ADV textbox");
+        assert_eq!(runtime.text_state.last_text_value, 0);
+        assert_eq!(runtime.text_voice_value(), voice);
+        assert!(
+            !runtime.game_audio.contains_key(&(13, 0)),
+            "set_history must not start voice playback"
+        );
+        assert_eq!(runtime.history_state.records.len(), 1);
+        assert_eq!(runtime.history_state.records[0][1..4], [1234, 5678, voice]);
+
+        // Paired `text_n` (2:18) and `text_cat` (2:19) must not duplicate history records,
+        // and `text_cat` must not start a second voice playback.
+        runtime.stack.extend([0, 2001, 5678, voice]);
+        assert!(matches!(
+            runtime.dispatch_text_stub(
+                18,
+                &assets,
+                Nls::ShiftJis,
+                Some(&mut resources),
+                Some(&mut audio)
+            ),
+            ExtCallOutcome::Wait { value: 1, .. }
+        ));
+        assert_eq!(runtime.history_state.records.len(), 1);
+        assert!(runtime.game_audio.contains_key(&(13, 0)));
+        let first_voice_handle = runtime.game_audio[&(13, 0)];
+
+        runtime.stack.extend([0, 2002, 5678, voice]);
+        assert!(matches!(
+            runtime.dispatch_text_stub(
+                19,
+                &assets,
+                Nls::ShiftJis,
+                Some(&mut resources),
+                Some(&mut audio)
+            ),
+            ExtCallOutcome::Wait { value: 1, .. }
+        ));
+        assert_eq!(runtime.history_state.records.len(), 1);
+        assert_eq!(runtime.game_audio[&(13, 0)], first_voice_handle);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "host-audio")]
+    #[test]
+    fn voice_play_flag_two_waits_for_playback_and_cancels_on_click() {
+        let root = std::env::temp_dir().join(format!(
+            "sena_voice_wait_flag2_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        // ~100ms mono 8kHz 16-bit PCM WAV (800 samples = 1600 bytes)
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 1600).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&1600u32.to_le_bytes());
+        wav.extend(std::iter::repeat_n(0u8, 1600));
+        std::fs::write(root.join("cutin_vo.wav"), &wav).unwrap();
+
+        let mut resources = ResourceManager::new(&root, Nls::ShiftJis);
+        let mut audio = AudioSystem::new(AudioConfig { enabled: true }).unwrap();
+        let sink = audio.host_sink();
+        let (assets, _) = empty_core_assets(false);
+
+        let mut runtime = ScriptRuntime::boot(0x0100, ScriptRuntimeConfig::default());
+        runtime.extcall_instruction_size = 12;
+        let voice = runtime.store_dynamic_string("cutin_vo".into());
+        // Push order: fade_ms=0, flags=2 (wait), voice_id, slot=-1
+        runtime.stack.extend([0, 2, voice, -1]);
+        runtime.pc = 0x010C;
+        let outcome = runtime.dispatch_voice_ext(
+            0,
+            &assets,
+            Nls::ShiftJis,
+            Some(&mut resources),
+            Some(&mut audio),
+            None,
+        );
+        assert_eq!(
+            outcome,
+            ExtCallOutcome::Wait {
+                value: 0,
+                request: WaitRequest::Frame(1),
+            }
+        );
+        assert!(runtime.stack.is_empty());
+        assert_eq!(runtime.pc, 0x0100, "PC must rewind while voice wait is active");
+        assert!(runtime.pending_voice_play_wait.is_some());
+
+        // Still playing on next frame -> keeps rewinding PC without popping stack.
+        runtime.pc = 0x010C;
+        let still = runtime.dispatch_voice_ext(
+            0,
+            &assets,
+            Nls::ShiftJis,
+            Some(&mut resources),
+            Some(&mut audio),
+            None,
+        );
+        assert_eq!(
+            still,
+            ExtCallOutcome::Wait {
+                value: 0,
+                request: WaitRequest::Frame(1),
+            }
+        );
+        assert_eq!(runtime.pc, 0x0100);
+
+        // Drain >200ms at 48kHz stereo so Kira finishes the 100ms voice naturally.
+        let mut pcm = vec![0i16; 4096];
+        for _ in 0..8 {
+            sink.render_i16(&mut pcm);
+        }
+        runtime.pc = 0x010C;
+        let done = runtime.dispatch_voice_ext(
+            0,
+            &assets,
+            Nls::ShiftJis,
+            Some(&mut resources),
+            Some(&mut audio),
+            None,
+        );
+        assert_eq!(
+            done,
+            ExtCallOutcome::Wait {
+                value: 0,
+                request: WaitRequest::Frame(1),
+            }
+        );
+        assert_eq!(runtime.pc, 0x010C, "PC must advance once voice completes");
+        assert!(runtime.pending_voice_play_wait.is_none());
+
+        // Second playback cancelled mid-line by left click push.
+        runtime.stack.extend([0, 2, voice, -1]);
+        runtime.pc = 0x020C;
+        let _ = runtime.dispatch_voice_ext(
+            0,
+            &assets,
+            Nls::ShiftJis,
+            Some(&mut resources),
+            Some(&mut audio),
+            None,
+        );
+        assert_eq!(runtime.pc, 0x0200);
+        let mut input = PalInputState::new();
+        input.begin_frame();
+        input.handle_input_event(&crate::event::InputEvent::MouseInput {
+            button: crate::event::MouseButton::Left,
+            pressed: true,
+        });
+        runtime.pc = 0x020C;
+        let cancelled = runtime.dispatch_voice_ext(
+            0,
+            &assets,
+            Nls::ShiftJis,
+            Some(&mut resources),
+            Some(&mut audio),
+            Some(&input),
+        );
+        assert_eq!(
+            cancelled,
+            ExtCallOutcome::Wait {
+                value: 0,
+                request: WaitRequest::Frame(1),
+            }
+        );
+        assert_eq!(runtime.pc, 0x020C, "left click must cancel voice wait and advance PC");
+        assert!(runtime.pending_voice_play_wait.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn packed_button_sp_move_and_get_pos_work_without_registered_profile() {
+        let (assets, _) = empty_core_assets(false);
+        let mut sprites = SpriteSystem::new();
+        let handle = sprites
+            .create_rgba_sprite(
+                64,
+                64,
+                vec![255; 64 * 64 * 4],
+                PalVec3::new(0, 0, 0),
+                10,
+                "MAIN_BTN_BASE1",
+            )
+            .expect("create button sprite");
+        sprites.set_offset_pos(handle, 1065, 0);
+
+        let mut runtime = ScriptRuntime::boot(0x0010, ScriptRuntimeConfig::default());
+        runtime.game_buttons.insert(
+            (0, 1),
+            GameButtonEntry {
+                registration_order: 1,
+                native_flags: 0,
+                hover_callbacks: [None, None],
+                handle,
+                name: "MAIN_BTN_BASE1".to_owned(),
+                visible: true,
+                enabled: true,
+                locked: false,
+                toggle: 0,
+                alpha: 255,
+                slider_offset: 0,
+                base_position: [0, 0],
+                slider_position: [0, 0],
+                hit_rect: None,
+                gosub_point: None,
+                anim_resource: None,
+                anim_play_flag: 0,
+            },
+        );
+
+        let packed_slot = 0x0200_0001_i32;
+        // 3:25 sp_set_pos_move(slot, dx, dy, dz) pushes [dz, dy, dx, slot]
+        for v in [0, 0, 175, packed_slot] {
+            runtime.stack.push(v);
+        }
+        assert_eq!(
+            runtime.ext_sp_set_pos_move(&assets, Some(&mut sprites)),
+            ExtCallOutcome::Value(1)
+        );
+        assert_eq!(sprites.get(handle).unwrap().effective_position().x, 1240);
+        assert_eq!(runtime.game_buttons.get(&(0, 1)).unwrap().base_position, [175, 0]);
+
+        // 3:28 sp_get_pos_to_mem(slot, dst_x, dst_y, dst_z) writes temp_mem
+        for v in [-1, 1, 0, packed_slot] {
+            runtime.stack.push(v);
+        }
+        assert_eq!(
+            runtime.ext_sp_get_pos_to_mem(&assets, Some(&mut sprites)),
+            ExtCallOutcome::Value(1)
+        );
+        assert_eq!(runtime.temp_mem.first().copied(), Some(175));
+        assert_eq!(runtime.temp_mem.get(1).copied(), Some(0));
+    }
+
+    #[test]
+    fn button_block_extcall_respects_single_arg_script_arity() {
+        let (mut assets, _) = empty_core_assets(false);
+        assets.script_extcall_arities.insert((8, 42), 1);
+
+        let mut runtime = ScriptRuntime::boot(0x0010, ScriptRuntimeConfig::default());
+        runtime.pal_time_ms = 500;
+        runtime.stack.push(999);
+        runtime.stack.push(300);
+
+        let outcome = runtime.dispatch_button_ext_impl(
+            42,
+            &assets,
+            Nls::ShiftJis,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(outcome, ExtCallOutcome::Continue);
+        assert_eq!(runtime.stack, vec![999]);
+        assert_eq!(runtime.system_button_blocked_at, Some(500));
+        assert_eq!(runtime.button_input_block_duration, 300);
+    }
+
+    #[test]
+    fn script_alpha_driven_adv_menu_reveals_panel_without_click_toggle() {
+        let mut sprites = SpriteSystem::new();
+        let mk = |sprites: &mut SpriteSystem, ox: i32, alpha: u8, name: &str| {
+            let h = sprites
+                .create_rgba_sprite(
+                    64,
+                    64,
+                    vec![255; 64 * 64 * 4],
+                    PalVec3::new(0, 0, 0),
+                    10,
+                    name,
+                )
+                .expect("create sprite");
+            sprites.set_offset_pos(h, ox, 0);
+            sprites.set_alpha(h, alpha);
+            h
+        };
+        let text_h = mk(&mut sprites, 0, 255, "TEXT");
+        sprites.view_ctrl(text_h, true);
+        let compact = mk(&mut sprites, 1051, 255, "MAIN_BTN_BASE0");
+        let expanded = mk(&mut sprites, 1065, 0, "MAIN_BTN_BASE1");
+        let qsave = mk(&mut sprites, 1111, 0, "MAIN_BTN_QSAVE");
+
+        let mut runtime = ScriptRuntime::boot(0x0010, ScriptRuntimeConfig::default());
+        runtime.text_state.initialized = true;
+        runtime.text_state.visible = true;
+        runtime.text_state.sprite = Some(text_h);
+        for (idx, handle, name, alpha) in [
+            (22, compact, "MAIN_BTN_BASE0", 255),
+            (1, expanded, "MAIN_BTN_BASE1", 0),
+            (5, qsave, "MAIN_BTN_QSAVE", 0),
+        ] {
+            runtime.game_buttons.insert(
+                (0, idx),
+                GameButtonEntry {
+                    registration_order: idx as u64,
+                    native_flags: 0,
+                    hover_callbacks: [None, None],
+                    handle,
+                    name: name.to_owned(),
+                    visible: true,
+                    enabled: true,
+                    locked: false,
+                    toggle: 0,
+                    alpha,
+                    slider_offset: 0,
+                    base_position: [0, 0],
+                    slider_position: [0, 0],
+                    hit_rect: None,
+                    gosub_point: None,
+                    anim_resource: None,
+                    anim_play_flag: 0,
+                },
+            );
+        }
+
+        // Closed by script alpha: compact visible, expanded & panel button hidden.
+        runtime.sync_adv_button_chrome_visibility(&mut sprites);
+        assert!(sprites.get(compact).unwrap().visible);
+        assert!(!sprites.get(expanded).unwrap().visible);
+        assert!(!sprites.get(qsave).unwrap().visible);
+
+        // Opened by script alpha (hover slide-out): expanded & panel button visible without click.
+        sprites.set_alpha(compact, 0);
+        sprites.set_alpha(expanded, 255);
+        sprites.set_alpha(qsave, 255);
+        runtime.sync_adv_button_chrome_visibility(&mut sprites);
+        assert!(!sprites.get(compact).unwrap().visible);
+        assert!(sprites.get(expanded).unwrap().visible);
+        assert!(sprites.get(qsave).unwrap().visible);
+    }
+
+    #[test]
+    fn sp_set_alpha_routes_window_layers_without_clobbering_buttons() {
+        let mut sprites = SpriteSystem::new();
+        let mk = |sprites: &mut SpriteSystem, name: &str| {
+            sprites
+                .create_rgba_sprite(
+                    16,
+                    16,
+                    vec![255; 16 * 16 * 4],
+                    PalVec3::default(),
+                    10,
+                    name,
+                )
+                .expect("create sprite")
+        };
+        let body = mk(&mut sprites, "adv:text");
+        let name = mk(&mut sprites, "adv:name");
+        let btn4 = mk(&mut sprites, "BTN4");
+        sprites.set_alpha(body, 0);
+        sprites.set_alpha(name, 0);
+        sprites.set_alpha(btn4, 120);
+
+        let mut runtime = ScriptRuntime::boot(0x0010, ScriptRuntimeConfig::default());
+        runtime.text_state.sprite = Some(body);
+        runtime.text_state.name_sprite = Some(name);
+        runtime.game_buttons.insert(
+            (0, 4),
+            GameButtonEntry {
+                registration_order: 4,
+                native_flags: 0,
+                hover_callbacks: [None, None],
+                handle: btn4,
+                name: "BTN4".to_owned(),
+                visible: true,
+                enabled: true,
+                locked: false,
+                toggle: 0,
+                alpha: 120,
+                slider_offset: 0,
+                base_position: [0, 0],
+                slider_position: [0, 0],
+                hit_rect: None,
+                gosub_point: None,
+                anim_resource: None,
+                anim_play_flag: 0,
+            },
+        );
+
+        // 3:6(0x01000004, 255) and 3:6(0x01000005, 255) restore adv:text and adv:name
+        // without touching button (0, 4).
+        for (slot, expected_handle) in [(0x0100_0004_i32, body), (0x0100_0005_i32, name)] {
+            runtime.stack.push(255);
+            runtime.stack.push(slot);
+            assert_eq!(
+                runtime.ext_sp_set_alpha(Some(&mut sprites)),
+                ExtCallOutcome::Value(1)
+            );
+            assert_eq!(sprites.get(expected_handle).unwrap().color.alpha(), 255);
+        }
+        assert_eq!(sprites.get(btn4).unwrap().color.alpha(), 120);
+        assert_eq!(runtime.game_buttons.get(&(0, 4)).unwrap().alpha, 120);
+
+        // 3:6(0x02000004, 200) targets button (0, 4) specifically.
+        runtime.stack.push(200);
+        runtime.stack.push(0x0200_0004_i32);
+        assert_eq!(
+            runtime.ext_sp_set_alpha(Some(&mut sprites)),
+            ExtCallOutcome::Value(1)
+        );
+        assert_eq!(sprites.get(btn4).unwrap().color.alpha(), 200);
+        assert_eq!(runtime.game_buttons.get(&(0, 4)).unwrap().alpha, 200);
+    }
+
+    #[test]
+    fn wrapped_text_with_effect_3_preserves_full_bottom_outline_without_clipping() {
+        let mut font = PalFontSystem::new();
+        font.set_profile(PalFontProfile::Standard);
+        font.set_font_size(26);
+        font.set_effect(3);
+        font.set_color(0xFFFF_FFFF, 0xFF00_0000);
+        assert_eq!(font.raster_padding(), (4, 4));
+        let (w, h, lines) = measure_wrapped_text(&font, "久りな\n久りな", 600);
+        assert_eq!(lines.len(), 2);
+        let (bw, bh, rgba, layouts) = rasterize_text_block_with_layout(&font, &lines, w, h);
+        assert_eq!(bw, w);
+        assert_eq!(bh, h);
+        assert_eq!(layouts.len(), 2);
+        // Second line must not drift past block height and its bottom outline must fit.
+        let second = &layouts[1];
+        assert!(second.y + second.height <= bh);
+        let last_ink_row = (0..bh)
+            .rev()
+            .find(|&row| {
+                (0..bw).any(|col| rgba[((row * bw + col) * 4 + 3) as usize] > 0)
+            })
+            .expect("rasterized text has ink");
+        assert!(last_ink_row < bh);
+        assert!(last_ink_row > second.y + 20);
+    }
+
+    #[test]
+    fn direct_four_arg_sp_set_ex_and_non_fhd_scaling_preserve_logical_coords() {
+        // 4-arg direct sp_set_ex on 960x600 (-120, -100) must NOT go through mode coords
+        // and must render at (-120, -100) without shrinking by 960/1280.
+        let (nx, ny, nz) = native_place_sprite(true, -120, -100, 0, 1200, 800, 0, 0, 960, 600);
+        let visual = GameSpriteWrapperVisual {
+            native_x: nx,
+            native_y: ny,
+            native_z: nz,
+            raw_scale: 100,
+            width: 1200,
+            height: 800,
+            arg_count: 4,
+            direct_coords: true,
+            project_native_draw: false,
+        };
+        let (rx, ry, _, _) = render_from_native_wrapper(visual, 960, 600);
+        assert!((rx - (-120.0)).abs() < 0.01);
+        assert!((ry - (-100.0)).abs() < 0.01);
+
+        // 800x600 direct (0, 0) renders at (0, 0) (no 800/1280 shrink or mode-x shift).
+        let (nx8, ny8, _) = native_place_sprite(true, 0, 0, 0, 800, 600, 0, 0, 800, 600);
+        let v8 = GameSpriteWrapperVisual {
+            native_x: nx8,
+            native_y: ny8,
+            ..visual
+        };
+        let (rx8, ry8, _, _) = render_from_native_wrapper(v8, 800, 600);
+        assert!((rx8 - 0.0).abs() < 0.01);
+        assert!((ry8 - 0.0).abs() < 0.01);
+
+        // 1920x1080 FHD port still scales 1280x720 script coordinates by 1.5x.
+        assert_eq!(scale_script_x(100, 1920), 150);
+        assert_eq!(scale_script_y(100, 1080), 150);
+        assert_eq!(scale_script_x(100, 960), 100);
+        assert_eq!(scale_script_y(100, 600), 100);
+        assert_eq!(scale_script_x(100, 800), 100);
+    }
+
+    #[test]
+    fn nine_digit_solid_color_and_graphic_record_priority_lift_save_canvas() {
+        assert_eq!(parse_solid_color_name_argb("#F00FF0000"), Some((0, 255, 0, 0)));
+        assert_eq!(parse_solid_color_name_argb("#FF112233"), Some((255, 0x11, 0x22, 0x33)));
+        assert_eq!(parse_solid_color_name_argb("#112233"), Some((255, 0x11, 0x22, 0x33)));
+        assert_eq!(parse_solid_color_name_argb("#BK203D"), None);
+
+        let base = crate::assets::GraphicIndex::RECORD_BASE_AFTER_DOLLAR_HEADER;
+        let mut raw = vec![0u8; base + crate::assets::GraphicIndex::RECORD_SIZE];
+        raw[0x10..0x12].copy_from_slice(&1u16.to_le_bytes()); // bucket 0 count = 1
+        raw[0x14..0x18].copy_from_slice(&0u32.to_le_bytes()); // bucket 0 offset = 0
+        raw[base..base + 9].copy_from_slice(b"REC_BLANK");
+        raw[base + 0x20..base + 0x24].copy_from_slice(&0x1001u32.to_le_bytes());
+        raw[base + 0x24..base + 0x2E].copy_from_slice(b"#F00FF0000");
+        raw[base + 0x64..base + 0x68].copy_from_slice(&(-1i32).to_le_bytes());
+        let index = crate::assets::GraphicIndex::parse(&raw).expect("parse graphic index");
+        let rec = index.lookup("REC_BLANK").expect("lookup REC_BLANK");
+        assert_eq!(rec.replacement_resource().as_deref(), Some("#F00FF0000"));
+        assert_eq!(rec.priority_lane, -1);
+
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let mut sprites = SpriteSystem::new();
+        runtime.create_solid_sprite(
+            &mut sprites,
+            65,
+            4,
+            true,
+            0,
+            0,
+            0,
+            0,
+            255,
+            0,
+            0,
+            "#F00FF0000",
+            Some(rec),
+        );
+        let handle = runtime.game_sprites[&65];
+        let sprite = sprites.get(handle).unwrap();
+        // Base slot 65 priority is 65 - 0x1387 = -4934; lane -1 lifts by +134 to -4800,
+        // placing save drawings above group buttons (0 - 0x1302 = -4866).
+        assert_eq!(sprite.effective_priority(), -4800);
+        assert!(sprite.effective_priority() > button_render_priority(0, 0));
+    }
+
+    #[test]
+    fn adv_name_honors_configured_y_and_ignores_distant_voice_button() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let mut sprites = SpriteSystem::new();
+        runtime.text_state.initialized = true;
+        runtime.text_state.visible = true;
+        runtime.text_state.init_args[2] = 310; // name_x
+        runtime.text_state.init_args[1] = 530; // name_y
+        runtime.text_state.init_args[7] = 26; // font_size
+        runtime.text_state.render_cache = Some(AdvTextPanelCache {
+            panel_width: 1280,
+            panel_height: 180,
+            panel_rgba: vec![0; 1280 * 180 * 4],
+            text_width: 1,
+            text_rgba: vec![0; 4],
+            thresholds: None,
+            text_origin_x: 0,
+            text_origin_y: 0,
+            lines: Vec::new(),
+            full_char_count: 0,
+            sprite_x: 0,
+            sprite_y: 540,
+        });
+        let distant_voice = sprites
+            .create_rgba_sprite(
+                57,
+                23,
+                vec![255; 57 * 23 * 4],
+                PalVec3::new(400, 697, 0),
+                button_render_priority(0, 0),
+                "MAIN_BTN_VOICE".to_owned(),
+            )
+            .unwrap();
+        runtime.game_buttons.insert(
+            (0, 0),
+            GameButtonEntry {
+                registration_order: 0,
+                native_flags: 0,
+                hover_callbacks: [None, None],
+                handle: distant_voice,
+                name: "MAIN_BTN_VOICE".to_owned(),
+                visible: true,
+                enabled: false,
+                locked: false,
+                toggle: 3,
+                alpha: 255,
+                slider_offset: 0,
+                base_position: [400, 697],
+                slider_position: [0, 0],
+                hit_rect: None,
+                gosub_point: None,
+                anim_resource: None,
+                anim_play_flag: 0,
+            },
+        );
+
+        runtime.sync_adv_name_sprite("テスト", &mut sprites);
+        let name_handle = runtime.text_state.name_sprite.expect("name sprite created");
+        let name_pos = sprites.get(name_handle).unwrap().effective_position();
+        assert_eq!(name_pos.x, 310);
+        // Must stay at configured NAME_DRAW_Y (+2 for non-mode-1), NOT sunk to y=697.
+        assert_eq!(name_pos.y, 532);
+
+        // Standalone distant voice button must stay hidden when unvoiced (`enabled == false`).
+        let body_handle = sprites
+            .create_rgba_sprite(16, 16, vec![255; 16 * 16 * 4], PalVec3::default(), 0, "adv:text".to_owned())
+            .unwrap();
+        runtime.text_state.sprite = Some(body_handle);
+        runtime.sync_adv_button_chrome_visibility(&mut sprites);
+        assert!(!sprites.get(distant_voice).unwrap().visible);
+    }
+
+    #[test]
+    fn capture_thumbnail_retains_full_resolution_retrom_screenshot() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let sprites = SpriteSystem::new();
+        runtime.save_state.thumbnail_size = [115, 72];
+        let mut scene = crate::scene::FrameScene::boot();
+        scene.logical_width = 960;
+        scene.logical_height = 600;
+        scene.clear_color = [10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 1.0];
+        runtime.set_presented_save_scene(scene);
+        runtime.capture_thumbnail(&sprites);
+        assert!(runtime.save_state.pending_thumbnail_scene.is_some());
+        assert!(runtime.save_state.thumbnail_pixels.is_empty());
+        runtime.materialize_pending_thumbnail();
+
+        assert_eq!(runtime.save_state.thumbnail_size, [115, 72]);
+        assert_eq!(runtime.save_state.thumbnail_pixels.len(), 115 * 72 * 4);
+        let (sw, sh, spx) = runtime
+            .save_state
+            .retrom_screenshot
+            .as_ref()
+            .expect("full-resolution host screenshot retained");
+        assert_eq!((*sw, *sh), (960, 600));
+        assert_eq!(spx.len(), 960 * 600 * 4);
+        assert_eq!(&spx[..4], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn adv_name_standard_profile_honors_name_draw_y_even_when_voice_plate_encloses_it() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let mut sprites = SpriteSystem::new();
+        runtime.text_state.initialized = true;
+        runtime.text_state.visible = true;
+        runtime.text_state.init_args[2] = 348; // name_x
+        runtime.text_state.init_args[1] = 538; // name_y
+        runtime.text_state.init_args[7] = 26; // font_size
+        runtime.text_state.render_cache = Some(AdvTextPanelCache {
+            panel_width: 1280,
+            panel_height: 166,
+            panel_rgba: vec![0; 1280 * 166 * 4],
+            text_width: 1,
+            text_rgba: vec![0; 4],
+            thresholds: None,
+            text_origin_x: 0,
+            text_origin_y: 0,
+            lines: Vec::new(),
+            full_char_count: 0,
+            sprite_x: 0,
+            sprite_y: 554,
+        });
+        let voice_plate = sprites
+            .create_rgba_sprite(
+                386,
+                64,
+                vec![255; 386 * 64 * 4],
+                PalVec3::new(326, 510, 0),
+                button_render_priority(1, 0),
+                "MAIN_BTN_VOICE".to_owned(),
+            )
+            .unwrap();
+        runtime.game_buttons.insert(
+            (0, 1),
+            GameButtonEntry {
+                registration_order: 1,
+                native_flags: 0,
+                hover_callbacks: [None, None],
+                handle: voice_plate,
+                name: "MAIN_BTN_VOICE".to_owned(),
+                visible: true,
+                enabled: false,
+                locked: false,
+                toggle: 3,
+                alpha: 255,
+                slider_offset: 0,
+                base_position: [326, 510],
+                slider_position: [0, 0],
+                hit_rect: None,
+                gosub_point: None,
+                anim_resource: None,
+                anim_play_flag: 0,
+            },
+        );
+        runtime.sync_adv_name_sprite("朱雀院", &mut sprites);
+        let name_handle = runtime.text_state.name_sprite.expect("name sprite created");
+        let name_sprite = sprites.get(name_handle).unwrap();
+        // Standard profile must keep NAME_DRAW_Y + 2 (540), not pull upward toward y=528.
+        assert_eq!(name_sprite.effective_position().y, 540);
+        // Priority must stay above the enclosing voice nameplate.
+        assert_eq!(
+            name_sprite.effective_priority(),
+            sprites.get(voice_plate).unwrap().effective_priority() + 1
+        );
+    }
+
+    #[test]
+    fn three_arg_sp_move_ex_sets_absolute_position_instead_of_rotation() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        runtime.fallback_logical_size = Some((960, 600));
+        let mut sprites = SpriteSystem::new();
+        let (mut assets, _) = empty_core_assets(false);
+        assets.script_extcall_arities.insert((3, 14), 3);
+        runtime.create_solid_sprite(
+            &mut sprites,
+            70,
+            4,
+            true,
+            0,
+            0,
+            0,
+            255,
+            255,
+            0,
+            0,
+            "#FFFF0000",
+            None,
+        );
+        // Push (y, x, slot) -> pops slot=70, x=240, y=150
+        runtime.stack.extend([150, 240, 70]);
+        assert_eq!(
+            runtime.ext_sp_move_ex(&assets, Some(&mut sprites)),
+            ExtCallOutcome::Value(1)
+        );
+        let sprite = sprites.get(runtime.game_sprites[&70]).unwrap();
+        assert!((sprite.position.x - 240.0).abs() < 0.01);
+        assert!((sprite.position.y - 150.0).abs() < 0.01);
+        assert_eq!(sprite.rotation, PalVec3::default());
+    }
+
+    #[test]
+    fn continue_save_and_two_arg_move_save_extcalls_round_trip() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let (mut assets, _) = empty_core_assets(false);
+        assets.script_extcall_arities.insert((10, 29), 2);
+        // 10:18(1) enables continue saving
+        runtime.stack.push(1);
+        assert_eq!(
+            runtime.dispatch_save_stub(18, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        assert!(runtime.save_state.continue_enabled);
+        // 10:19() reports 0 before continue save exists
+        assert_eq!(
+            runtime.dispatch_save_stub(19, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(0)
+        );
+        // Arm checkpoint and save to slot -1 (continue)
+        runtime.capture_save_checkpoint(&assets, Nls::ShiftJis, None);
+        runtime.stack.extend([0, -1]);
+        assert_eq!(
+            runtime.dispatch_save_stub(0, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        assert_eq!(
+            runtime.dispatch_save_stub(19, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        // Save slot 0 and move 0 -> 5 via 2-arg 10:29(dest=5, src=0)
+        runtime.stack.extend([1, 0]);
+        assert_eq!(
+            runtime.dispatch_save_stub(0, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        runtime.stack.extend([0, 5]);
+        assert_eq!(
+            runtime.dispatch_save_stub(29, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        assert!(!runtime.save_state.snapshots.contains_key(&0));
+        assert!(runtime.save_state.snapshots.contains_key(&5));
+    }
+
+    #[test]
+    fn ext_string_contains_and_strgetcf_resolve_file_dat_slots() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let (mut assets, _) = empty_core_assets(false);
+        let mut file_dat = Vec::new();
+        file_dat.extend_from_slice(b"_FILE_LIST__");
+        file_dat.extend_from_slice(&5u32.to_le_bytes());
+        for entry in ["****", "BK210D", "#F00000000", "#", "MEV042C"] {
+            let mut slot = [0u8; 32];
+            slot[..entry.len()].copy_from_slice(entry.as_bytes());
+            file_dat.extend_from_slice(&slot);
+        }
+        assets.file_dat.bytes = file_dat;
+        assets.file_dat_layout = FileDatLayout::detect(&assets.file_dat.bytes);
+        // Put conflicting TEXT.DAT record at the same IDs to verify FILE.DAT wins.
+        let mut text_dat = Vec::new();
+        text_dat.extend_from_slice(b"_TEXT_LIST__");
+        text_dat.extend_from_slice(&5u32.to_le_bytes());
+        for id in 0..5u32 {
+            text_dat.extend_from_slice(&id.to_le_bytes());
+            text_dat.extend_from_slice(b"CONFLICT_TEXT\0");
+        }
+        assets.text_dat.bytes = text_dat;
+
+        // 18:3(haystack="BK210D" [1], needle="#" [3]) -> 0
+        runtime.stack.extend([3, 1]);
+        assert_eq!(
+            runtime.ext_string_contains(&assets, Nls::ShiftJis),
+            ExtCallOutcome::Value(0)
+        );
+        // 18:3(haystack="#F00000000" [2], needle="#" [3]) -> 1
+        runtime.stack.extend([3, 2]);
+        assert_eq!(
+            runtime.ext_string_contains(&assets, Nls::ShiftJis),
+            ExtCallOutcome::Value(1)
+        );
+        // Dynamic string + case-insensitive needle ("mev" inside "MEV042C" [4]) -> 1
+        let dyn_needle = 0x1000_0000_i32;
+        runtime.replace_dynamic_string(dyn_needle, "mev".to_string());
+        runtime.stack.extend([dyn_needle, 4]);
+        assert_eq!(
+            runtime.ext_string_contains(&assets, Nls::ShiftJis),
+            ExtCallOutcome::Value(1)
+        );
+        // 18:5(text="MEV042C" [4], offset=3, len=3) -> 42 (not 0 from TEXT.DAT)
+        runtime.stack.extend([3, 3, 4]);
+        assert_eq!(
+            runtime.ext_str_get_char_or_int(&assets, Nls::ShiftJis),
+            ExtCallOutcome::Value(42)
+        );
+    }
+
+    #[test]
+    fn four_to_three_mode_placement_centers_mode_five_and_widescreen_keeps_twenty_lanes() {
+        // 800x600 4:3 (FH.exe 0x40E600): mode 5 centers an 800px sprite at x=0.
+        assert_eq!(logical_place_sprite_mode_x(5, 800, 800), 0);
+        assert_eq!(logical_place_sprite_mode_x(0, 800, 800), -800);
+        assert_eq!(logical_place_sprite_mode_x(10, 800, 800), 800);
+        assert_eq!(logical_place_sprite_mode_x(3, 400, 800), 0);
+        // Widescreen 960x600 and 1280x720 keep the 20-lane grid (mode 10 = center).
+        assert_eq!(logical_place_sprite_mode_x(10, 960, 960), 0);
+        assert_eq!(logical_place_sprite_mode_x(10, 1280, 1280), 0);
+    }
+
+    #[test]
+    fn text_set_color_registers_speaker_color_without_clobbering_default_color() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let (mut assets, _) = empty_core_assets(false);
+        let mut text_dat = Vec::new();
+        text_dat.extend_from_slice(b"$TEXT_LIST__");
+        text_dat.extend_from_slice(&1u32.to_le_bytes());
+        let label_offset = text_dat.len() as i32;
+        text_dat.extend_from_slice(&1u32.to_le_bytes());
+        text_dat.extend_from_slice(b"Heroine\0");
+        assets.text_dat.bytes = text_dat;
+
+        runtime.text_state.text_color = 0x00FF_FFFF;
+        runtime.text_state.text_effect_color = 0x0000_0000;
+        // Native push order: effect_color, color, label_offset, slot -> pops [slot, label, color, effect]
+        runtime.stack.extend([0x001F_001F, 0x00FF_CDE9, label_offset, 1]);
+        assert_eq!(
+            runtime.dispatch_text_stub(28, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        // Default narration color stays white with black outline.
+        assert_eq!(runtime.active_adv_text_colors(""), (0x00FF_FFFF, 0x0000_0000));
+        assert_eq!(runtime.active_adv_text_colors("Other"), (0x00FF_FFFF, 0x0000_0000));
+        // Matching speaker uses the registered pastel pink color pair.
+        assert_eq!(runtime.active_adv_text_colors("Heroine"), (0x00FF_CDE9, 0x001F_001F));
+    }
+
+    #[test]
+    fn strgetcf_uses_one_based_offset_only_for_nine_arg_text_init_scripts() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let (mut assets, _) = empty_core_assets(false);
+        let mut file_dat = Vec::new();
+        file_dat.extend_from_slice(b"$FILE_LIST__");
+        file_dat.extend_from_slice(&4u32.to_le_bytes());
+        for entry in ["****", "ST14S_A010", "BK007A", "MEV042C"] {
+            let mut slot = [0u8; 32];
+            slot[..entry.len()].copy_from_slice(entry.as_bytes());
+            file_dat.extend_from_slice(&slot);
+        }
+        assets.file_dat.bytes = file_dat;
+        assets.file_dat_layout = FileDatLayout::detect(&assets.file_dat.bytes);
+        // Simulate 2009 9-arg text_init ABI (FH.exe 0x40DAB0: 1-based offset).
+        assets.script_extcall_arities.insert((2, 0), 9);
+        assets.script_extcall_arities.insert((3, 3), 4);
+        assets.script_extcall_arities.insert((3, 14), 3);
+
+        // 1-based offset 3, len 2 on "ST14S_A010" -> "14" -> 14.
+        runtime.stack.extend([2, 3, 1]);
+        assert_eq!(
+            runtime.ext_str_get_char_or_int(&assets, Nls::ShiftJis),
+            ExtCallOutcome::Value(14)
+        );
+        // 1-based offset 3, len 3 on "BK007A" -> "007" -> 7.
+        runtime.stack.extend([3, 3, 2]);
+        assert_eq!(
+            runtime.ext_str_get_char_or_int(&assets, Nls::ShiftJis),
+            ExtCallOutcome::Value(7)
+        );
+        // Out-of-range 0 offset returns 0 safely.
+        runtime.stack.extend([2, 0, 1]);
+        assert_eq!(
+            runtime.ext_str_get_char_or_int(&assets, Nls::ShiftJis),
+            ExtCallOutcome::Value(0)
+        );
+
+        // 2010+ 8-arg text_init 2D builds (still 4-arg sp_set_ex, 3-arg sp_move_ex)
+        // use 0-based offsets (e.g. "MEV042C" offset=3 len=3 -> 42, "ST14S_A010" offset=2 len=2 -> 14).
+        assets.script_extcall_arities.insert((2, 0), 8);
+        runtime.stack.extend([3, 3, 3]);
+        assert_eq!(
+            runtime.ext_str_get_char_or_int(&assets, Nls::ShiftJis),
+            ExtCallOutcome::Value(42)
+        );
+        runtime.stack.extend([2, 2, 1]);
+        assert_eq!(
+            runtime.ext_str_get_char_or_int(&assets, Nls::ShiftJis),
+            ExtCallOutcome::Value(14)
+        );
+    }
+
+    #[test]
+    fn adv_text_and_name_stay_above_enclosing_face_window_and_under_negative_popups() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let mut sprites = SpriteSystem::new();
+        // Register face slot 1 -> sprite slot 63 on priority_lane -1 (native z=4802, prio=-4802).
+        runtime.game_face_slots.insert(
+            1,
+            GameFaceSlot {
+                sprite_slot: 63,
+                center_x: -1,
+                center_y: -1,
+                priority_lane: -1,
+            },
+        );
+        let win_handle = sprites
+            .create_rgba_sprite(
+                624,
+                135,
+                vec![255; 624 * 135 * 4],
+                PalVec3::new(150, 451, 0),
+                -4802,
+                "WIN_BASE01",
+            )
+            .unwrap();
+        runtime.game_sprites.insert(63, win_handle);
+
+        // At cursor 0, ADV text (inside WIN_BASE01) and name (overlapping top edge)
+        // must both sit strictly above WIN_BASE01 (-4802).
+        let text_z = runtime.adv_text_body_render_priority(&sprites, 187, 474, 528, 90);
+        let name_z = runtime.adv_name_render_priority(&sprites, 182, 445, 64, 24);
+        assert!(text_z > -4802, "body text ({text_z}) must draw above WIN_BASE01 (-4802)");
+        assert!(name_z > -4802, "speaker name ({name_z}) must draw above WIN_BASE01 (-4802)");
+
+        // Opening a modal popup on a negative cursor restores text priority to the
+        // baseline ADV band so the popup background covers ADV text.
+        runtime.sprite_priority_cursor = -134;
+        let popup_text_z = runtime.adv_text_body_render_priority(&sprites, 187, 474, 528, 90);
+        assert_eq!(popup_text_z, adv_text_render_priority(-134) + 1);
+    }
+
+    #[test]
+    fn adv_wait_refreshes_thumbnail_from_next_presented_scene_and_respects_load_thumbnail_gate() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        assert!(runtime.save_state.capture_from_screen);
+        let sprites = SpriteSystem::new();
+        runtime.save_state.thumbnail_size = [16, 10];
+
+        // Initial chapter-start savepoint captures a black scene.
+        let mut black_scene = crate::scene::FrameScene::boot();
+        black_scene.logical_width = 16;
+        black_scene.logical_height = 10;
+        black_scene.clear_color = [0.0, 0.0, 0.0, 1.0];
+        runtime.set_presented_save_scene(black_scene);
+        runtime.capture_thumbnail(&sprites);
+        runtime.materialize_pending_thumbnail();
+        assert_eq!(&runtime.save_state.thumbnail_pixels[..4], &[0, 0, 0, 255]);
+
+        // An ADV wait latches pending capture so the newly presented scene
+        // refreshes both thumbnail_pixels and retrom_screenshot before any menu opens.
+        runtime.save_state.pending_adv_thumbnail_capture = true;
+        let mut purple_scene = crate::scene::FrameScene::boot();
+        purple_scene.logical_width = 16;
+        purple_scene.logical_height = 10;
+        purple_scene.clear_color = [0.5, 0.25, 0.75, 1.0];
+        runtime.set_presented_save_scene(purple_scene);
+        assert!(!runtime.save_state.pending_adv_thumbnail_capture);
+        assert!(runtime.save_state.pending_thumbnail_scene.is_some());
+        runtime.materialize_pending_thumbnail();
+        assert!(runtime.save_state.thumbnail_pixels[0] >= 120);
+        assert!(runtime.save_state.thumbnail_pixels[2] >= 180);
+        let (_, _, host_px) = runtime.save_state.retrom_screenshot.as_ref().unwrap();
+        assert!(host_px[2] >= 180);
+
+        // Once load_thumbnail(filename) clears capture_from_screen, thumbnail_renew
+        // must not overwrite the loaded thumbnail until sentinel re-enables it.
+        let (assets, _) = empty_core_assets(false);
+        runtime.dynamic_strings.push("#112233".into());
+        runtime.stack.push(0x1000_0000);
+        runtime.ext_load_thumbnail(&assets, Nls::ShiftJis, None, None);
+        assert!(!runtime.save_state.capture_from_screen);
+        assert_eq!(&runtime.save_state.thumbnail_pixels[..4], &[0x11, 0x22, 0x33, 255]);
+
+        // thumbnail_renew while capture_from_screen is false keeps #112233.
+        let mut green_scene = crate::scene::FrameScene::boot();
+        green_scene.logical_width = 16;
+        green_scene.logical_height = 10;
+        green_scene.clear_color = [0.0, 1.0, 0.0, 1.0];
+        runtime.set_presented_save_scene(green_scene);
+        runtime.dispatch_save_stub(22, &assets, Nls::ShiftJis, None, Some(&mut SpriteSystem::new()));
+        runtime.materialize_pending_thumbnail();
+        assert_eq!(&runtime.save_state.thumbnail_pixels[..4], &[0x11, 0x22, 0x33, 255]);
+
+        // Sentinel 0x0FFFFFFF re-enables live capture.
+        runtime.stack.push(LOAD_THUMBNAIL_CAPTURE_SENTINEL);
+        runtime.ext_load_thumbnail(&assets, Nls::ShiftJis, None, None);
+        assert!(runtime.save_state.capture_from_screen);
+        runtime.dispatch_save_stub(22, &assets, Nls::ShiftJis, None, Some(&mut SpriteSystem::new()));
+        runtime.materialize_pending_thumbnail();
+        assert_eq!(&runtime.save_state.thumbnail_pixels[..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn face_slot_sprites_follow_text_init_show_hide_and_history_visibility() {
+        let (assets, _) = empty_core_assets(false);
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let mut sprites = SpriteSystem::new();
+
+        // Standard 8-arg text_init leaves the text window hidden until text/text_show.
+        for v in [0, 445, 182, 90, 528, 474, 187, 21] {
+            runtime.stack.push(v);
+        }
+        assert!(matches!(
+            runtime.dispatch_text_stub(0, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        ));
+        assert!(runtime.text_state.initialized);
+        assert!(!runtime.text_state.visible);
+        assert!(!runtime.adv_face_layers_visible());
+
+        // Register a face slot and mount a sprite in its mapped sprite slot.
+        for v in [-1, -1, -1, 63, 1] {
+            runtime.stack.push(v);
+        }
+        assert!(matches!(runtime.ext_face_init(), ExtCallOutcome::Value(1)));
+        let face_handle = sprites
+            .create_rgba_sprite(
+                64,
+                32,
+                vec![255; 64 * 32 * 4],
+                PalVec3::new(0, 0, 0),
+                -4802,
+                "FACE_FRAME",
+            )
+            .unwrap();
+        runtime.game_sprites.insert(63, face_handle);
+
+        // Before text/text_show, syncing ADV chrome hides registered face sprites.
+        runtime.sync_adv_button_chrome_visibility(&mut sprites);
+        assert!(!sprites.get(face_handle).unwrap().visible);
+
+        // text_show reveals registered face sprites.
+        runtime.stack.push(1);
+        assert!(matches!(
+            runtime.dispatch_text_stub(4, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        ));
+        assert!(runtime.adv_face_layers_visible());
+        runtime.sync_adv_button_chrome_visibility(&mut sprites);
+        assert!(sprites.get(face_handle).unwrap().visible);
+
+        // Opening history hides face sprites while leaving text_state.visible intact.
+        runtime.history_state.active = true;
+        runtime.sync_adv_button_chrome_visibility(&mut sprites);
+        assert!(!sprites.get(face_handle).unwrap().visible);
+
+        // Closing history restores face sprite visibility.
+        runtime.history_state.active = false;
+        runtime.sync_adv_button_chrome_visibility(&mut sprites);
+        assert!(sprites.get(face_handle).unwrap().visible);
+
+        // text_hide hides face sprites again.
+        runtime.stack.push(1);
+        assert!(matches!(
+            runtime.dispatch_text_stub(3, &assets, Nls::ShiftJis, None, None),
+            ExtCallOutcome::Value(1)
+        ));
+        runtime.sync_adv_button_chrome_visibility(&mut sprites);
+        assert!(!sprites.get(face_handle).unwrap().visible);
+
+        // Loading a scene preserves session-wide face_init slot mappings.
+        runtime.release_scene_for_load(&mut sprites);
+        assert_eq!(
+            runtime.game_face_slots.get(&1).map(|slot| slot.sprite_slot),
+            Some(63)
+        );
+    }
+
+    #[test]
+    fn gosub_point_evaluates_variable_operand_in_standard_softpal_profile() {
+        let (mut assets, _) = empty_core_assets(false);
+        assert!(!assets.registered_softpal);
+        // Point 0 -> PC 12, Point 1 -> PC 24 (callee: halt).
+        let mut points_bytes = Vec::new();
+        points_bytes.extend(b"$POINT_LIST\0\0\0\0\0");
+        points_bytes.extend(0u32.to_le_bytes()); // point 0 -> offset 0 (PC 12)
+        points_bytes.extend(12u32.to_le_bytes()); // point 1 -> offset 12 (PC 24)
+        let points = pal_script::point::PointTable::parse(&points_bytes).unwrap();
+
+        assets.script.bytes = b"Sv20".to_vec();
+        // Header (8 bytes) -> code starts at PC 12.
+        // PC 12: gosub_point var[1] (0x0001000B, 0x40000001) -> 8 bytes, return PC = 20.
+        // PC 20: nop (0x00010016)
+        // PC 24: ret (0x00010018)
+        for word in [0u32, 12, 0x0001_000B, 0x4000_0001, 0x0001_0016, 0x0001_0018] {
+            assets.script.bytes.extend(word.to_le_bytes());
+        }
+        let script = assets.script_image().unwrap();
+        let mut vm = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
+        vm.vars[1] = 1;
+
+        assert!(matches!(
+            vm.step(&script, &points, &[], &assets, None, None, None, None, None)
+                .unwrap(),
+            StepResult::Continue
+        ));
+        assert_eq!(vm.pc, 24, "indirect gosub_point var[1] must jump to point[1]");
+        assert_eq!(vm.call_stack, vec![20]);
+    }
+
+    #[test]
+    fn voice_ex_volume_and_enable_update_voice_info_and_live_channels() {
+        let root = std::env::temp_dir().join(format!(
+            "sena_voice_ex_sync_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend(40u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(4u32.to_le_bytes());
+        wav.extend([0u8; 4]);
+        std::fs::write(root.join("vo01_test.wav"), &wav).unwrap();
+        std::fs::write(root.join("other_test.wav"), &wav).unwrap();
+
+        let mut resources = ResourceManager::new(&root, Nls::ShiftJis);
+        let mut audio = AudioSystem::new(AudioConfig { enabled: false }).unwrap();
+        let (assets, points) = empty_core_assets(false);
+        let mut vm = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
+
+        // Enable native voice_info and register slot 0 ("vo01") + slot -1 fallback.
+        vm.stack = vec![1];
+        vm.dispatch_extcall(13, 7, &[], &assets, &points, None, None, None, None, None);
+        let prefix = vm.store_dynamic_string("vo01".into());
+        vm.stack = vec![1, 100, prefix, 0];
+        vm.dispatch_extcall(13, 4, &[], &assets, &points, None, None, None, None, None);
+        vm.stack = vec![1, 100, -1, -1];
+        vm.dispatch_extcall(13, 4, &[], &assets, &points, None, None, None, None, None);
+
+        // Play test voice on slot 7 (matching Sound config preview flags 0x180).
+        let sample = vm.store_dynamic_string("vo01_test".into());
+        vm.stack = vec![0, 0x180, sample, 7];
+        vm.dispatch_extcall(
+            13,
+            0,
+            &[],
+            &assets,
+            &points,
+            Some(&mut resources),
+            None,
+            None,
+            Some(&mut audio),
+            None,
+        );
+        let handle = vm.game_audio[&(13, 7)];
+        assert_eq!(audio.channel_volume(handle).unwrap().raw(), 10_000);
+
+        // set_voice_ex_volume(slot=0, volume=35, apply_now=1) updates voice_info[0],
+        // get_voice_ex_volume(0), AND the live playing voice channel immediately.
+        vm.stack = vec![1, 35, 0];
+        vm.dispatch_extcall(
+            13,
+            12,
+            &[],
+            &assets,
+            &points,
+            None,
+            None,
+            None,
+            Some(&mut audio),
+            None,
+        );
+        assert_eq!(vm.text_state.voice_info[&0].volume, 35);
+        assert_eq!(audio.channel_volume(handle).unwrap().raw(), 3500);
+        vm.stack = vec![0];
+        assert_eq!(
+            vm.dispatch_extcall(13, 11, &[], &assets, &points, None, None, None, None, None),
+            ExtCallOutcome::Value(35)
+        );
+        assert_eq!(vm.native_voice_channel_percent("vo01_test", 0x180), Some(35));
+
+        // voice_enable(slot=0, enabled=0, apply_now=1) mutes both voice_info[0] and live slot 7.
+        vm.stack = vec![1, 0, 0];
+        vm.dispatch_extcall(
+            13,
+            5,
+            &[],
+            &assets,
+            &points,
+            None,
+            None,
+            None,
+            Some(&mut audio),
+            None,
+        );
+        assert_eq!(audio.channel_volume(handle).unwrap().raw(), 0);
+        assert_eq!(vm.native_voice_channel_percent("vo01_test", 0x180), Some(0));
+        vm.stack = vec![0];
+        assert_eq!(
+            vm.dispatch_extcall(13, 6, &[], &assets, &points, None, None, None, None, None),
+            ExtCallOutcome::Value(0)
+        );
+
+        // Slot -1 fallback ("Other") updates voice_info[-1] without toggling global voice_enabled.
+        vm.stack = vec![0, 25, -1];
+        vm.dispatch_extcall(13, 12, &[], &assets, &points, None, None, None, None, None);
+        assert_eq!(vm.native_voice_channel_percent("other_test", 0x180), Some(25));
+        vm.stack = vec![0, 0, -1];
+        vm.dispatch_extcall(13, 5, &[], &assets, &points, None, None, None, None, None);
+        assert!(vm.text_state.voice_enabled);
+        assert_eq!(vm.native_voice_channel_percent("other_test", 0x180), Some(0));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn font_system_cursor_and_window_extcalls_preserve_vm_stack_frame() {
+        let (assets, points) = empty_core_assets(false);
+        let mut vm = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
+
+        // Caller frame pushed saved arg_base (0x40), then set_cursor(cursor_id=484, hot_x=0, hot_y=0).
+        vm.stack = vec![0x40, 0, 0, 484];
+        assert_eq!(
+            vm.dispatch_extcall(9, 48, &[], &assets, &points, None, None, None, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        assert_eq!(vm.stack, vec![0x40]);
+        assert!(!vm.system_state.cursor_null());
+
+        // Reset cursor with 0x0FFF_FFFF (NULL cursor) also pops all 3 args without clobbering saved arg_base.
+        vm.stack.extend([0, 0, 0x0FFF_FFFF]);
+        assert_eq!(
+            vm.dispatch_extcall(9, 48, &[], &assets, &points, None, None, None, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        assert_eq!(vm.stack, vec![0x40]);
+        assert!(vm.system_state.cursor_null());
+
+        // Category 9 index 11 (`PalEffectEnableIs`) consumes 0 args.
+        assert_eq!(
+            vm.dispatch_extcall(9, 11, &[], &assets, &points, None, None, None, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        assert_eq!(vm.stack, vec![0x40]);
+
+        // Category 9 index 42 (`PalWindowGetPos`) consumes 2 temp_mem destination args.
+        vm.write_temp_mem_absolute(10, 99);
+        vm.write_temp_mem_absolute(11, 88);
+        vm.stack.extend([11, 10]);
+        assert_eq!(
+            vm.dispatch_extcall(9, 42, &[], &assets, &points, None, None, None, None, None),
+            ExtCallOutcome::Value(1)
+        );
+        assert_eq!(vm.stack, vec![0x40]);
+        assert_eq!(vm.temp_mem[10], 0);
+        assert_eq!(vm.temp_mem[11], 0);
+    }
+
+    #[test]
+    fn resolve_script_string_applies_text_overlay_and_preserves_untranslated_sjis() {
+        let dir = std::env::temp_dir().join(format!(
+            "pal-vm-runtime-text-overlay-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let patch_root = dir.join(".retrom/patches/cn");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(&patch_root).unwrap();
+
+        let mut text_dat = Vec::new();
+        text_dat.extend_from_slice(b"$TEXT_LIST__");
+        text_dat.extend_from_slice(&2u32.to_le_bytes());
+        text_dat.extend_from_slice(&0u32.to_le_bytes());
+        text_dat.extend_from_slice(&[0x82, 0xA0, 0x00]); // SJIS U+3042
+        let second_offset = text_dat.len();
+        text_dat.extend_from_slice(&1u32.to_le_bytes());
+        text_dat.extend_from_slice(&[0x82, 0xA2, 0x00]); // SJIS U+3044
+
+        let mut override_bin = Vec::new();
+        override_bin.extend_from_slice(crate::assets::text_overlay::TEXT_OVERRIDE_MAGIC);
+        override_bin.extend_from_slice(&1u32.to_le_bytes());
+        override_bin.extend_from_slice(&0u32.to_le_bytes());
+        let translated = "\u{4E2D}\u{6587}";
+        override_bin.extend_from_slice(&(translated.len() as u32).to_le_bytes());
+        override_bin.extend_from_slice(translated.as_bytes());
+
+        std::fs::write(dir.join("data/archive.dat"), b"movie").unwrap();
+        std::fs::write(dir.join("data/Text.dat"), &text_dat).unwrap();
+        std::fs::write(patch_root.join("TEXT_OVERRIDE.BIN"), &override_bin).unwrap();
+
+        let mut manager = ResourceManager::bootstrap_with_overlays(
+            &dir,
+            Nls::Utf8,
+            None,
+            false,
+            std::slice::from_ref(&patch_root),
+        )
+        .unwrap();
+        let loaded_text = manager.open_decrypting("Text.dat").unwrap();
+        let overlay = crate::assets::TextOverlay::load(&mut manager, &loaded_text).unwrap();
+
+        let (mut assets, _) = empty_core_assets(false);
+        assets.text_dat = loaded_text;
+        assets.text_overlay = overlay;
+        let vm = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
+
+        assert_eq!(
+            vm.resolve_script_string(0x10, &assets, Nls::Utf8).as_deref(),
+            Some(translated)
+        );
+        assert_eq!(
+            vm.resolve_script_string(second_offset as i32, &assets, Nls::Utf8)
+                .as_deref(),
+            Some("\u{3044}")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

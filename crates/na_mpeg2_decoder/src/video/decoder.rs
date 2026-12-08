@@ -312,9 +312,11 @@ impl Decoder {
             self.cur = None;
             return Ok(());
         };
-        let Some(cur) = self.cur.take() else {
+        let Some(mut cur) = self.cur.take() else {
             return Ok(());
         };
+        cur.width = self.width;
+        cur.height = self.height;
 
         let cur_arc = Arc::new(cur);
         match pic.pict_type {
@@ -653,8 +655,16 @@ impl Decoder {
                         self.last_mv[0][1] = [0, 0];
                         self.field_select[0][0] = (self.picture_structure - 1) & 1;
                     } else {
-                        self.mv[0][0] = self.last_mv[0][0];
-                        self.mv[1][0] = self.last_mv[1][0];
+                        self.mv[0][0] = if self.full_pel[0] {
+                            [self.last_mv[0][0][0] * 2, self.last_mv[0][0][1] * 2]
+                        } else {
+                            self.last_mv[0][0]
+                        };
+                        self.mv[1][0] = if self.full_pel[1] {
+                            [self.last_mv[1][0][0] * 2, self.last_mv[1][0][1] * 2]
+                        } else {
+                            self.last_mv[1][0]
+                        };
                         self.field_select[0][0] = (self.picture_structure - 1) & 1;
                         self.field_select[1][0] = (self.picture_structure - 1) & 1;
                     }
@@ -1651,20 +1661,16 @@ impl Decoder {
     }
 
     fn load_default_intra_matrix(&mut self) {
-        for i in 0..64 {
-            let j = FF_ZIGZAG_DIRECT[i] as usize;
-            let v = FF_MPEG1_DEFAULT_INTRA_MATRIX[i];
-            self.intra_matrix[j] = v;
-            self.chroma_intra_matrix[j] = v;
+        for (i, &v) in FF_MPEG1_DEFAULT_INTRA_MATRIX.iter().enumerate() {
+            self.intra_matrix[i] = v;
+            self.chroma_intra_matrix[i] = v;
         }
     }
 
     fn load_default_inter_matrix(&mut self) {
-        for i in 0..64 {
-            let j = FF_ZIGZAG_DIRECT[i] as usize;
-            let v = FF_MPEG1_DEFAULT_NON_INTRA_MATRIX[i];
-            self.inter_matrix[j] = v;
-            self.chroma_inter_matrix[j] = v;
+        for (i, &v) in FF_MPEG1_DEFAULT_NON_INTRA_MATRIX.iter().enumerate() {
+            self.inter_matrix[i] = v;
+            self.chroma_inter_matrix[i] = v;
         }
     }
 
@@ -1780,4 +1786,48 @@ fn find_next_start_code(buf: &[u8], from: usize) -> Option<(usize, u8)> {
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_quant_matrices_preserve_raster_order() {
+        let mut decoder = Decoder::new();
+        decoder.load_default_matrices();
+        assert_eq!(decoder.intra_matrix, FF_MPEG1_DEFAULT_INTRA_MATRIX);
+        assert_eq!(decoder.chroma_intra_matrix, FF_MPEG1_DEFAULT_INTRA_MATRIX);
+        assert_eq!(decoder.inter_matrix, FF_MPEG1_DEFAULT_NON_INTRA_MATRIX);
+        assert_eq!(decoder.chroma_inter_matrix, FF_MPEG1_DEFAULT_NON_INTRA_MATRIX);
+        assert_eq!(decoder.intra_matrix[0], 8);
+        assert_eq!(decoder.intra_matrix[1], 16);
+        assert_eq!(decoder.intra_matrix[8], 16);
+        assert_eq!(decoder.intra_matrix[63], 83);
+    }
+
+    #[test]
+    fn finish_picture_exposes_cropped_display_dimensions() {
+        let mut decoder = Decoder::new();
+        decoder.width = 960;
+        decoder.height = 600;
+        decoder.mb_width = 60;
+        decoder.mb_height = 38;
+        decoder.chroma_format = 1;
+        let frame = Frame::new(960, 608, PixelFormat::Yuv420p);
+        decoder.cur = Some(frame);
+        decoder.pic = Some(PictureParams {
+            pict_type: PICT_TYPE_I,
+            _temporal_reference: 0,
+        });
+        let mut out = Vec::new();
+        decoder.finish_picture(&mut out).expect("finish picture");
+        assert!(out.is_empty());
+        let flushed = decoder.flush().expect("flush");
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].width, 960);
+        assert_eq!(flushed[0].height, 600);
+        assert_eq!(flushed[0].linesize_y, 960);
+        assert_eq!(flushed[0].data_y.len(), 960 * 608);
+    }
 }

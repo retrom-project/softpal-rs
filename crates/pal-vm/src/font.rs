@@ -17,6 +17,7 @@ static DEFAULT_TTF_BYTES: &[u8] = include_bytes!("default.ttf");
 pub enum PalFontProfile {
     #[default]
     Koikake,
+    Standard,
     LocalizedReference,
     Totsulover,
 }
@@ -389,6 +390,29 @@ impl PalFontSystem {
         )
     }
 
+    /// Extra canvas padding needed so glyph outlines do not clip at the right
+    /// or bottom edges of a standalone rasterized text surface. Effect 3
+    /// (two-pixel diamond outline) shifts the foreground by +2 and stamps up to
+    /// +2 beyond it, requiring 4 pixels of margin beyond the glyph cell.
+    pub fn raster_padding(&self) -> (u32, u32) {
+        let base_x = if self.profile == PalFontProfile::Totsulover {
+            3
+        } else {
+            2
+        };
+        if self.effect == 3 && self.profile != PalFontProfile::Koikake {
+            (base_x.max(4), 4)
+        } else {
+            (base_x, 2)
+        }
+    }
+
+    pub fn raster_size(&self, text: &str) -> (u32, u32) {
+        let (width, height) = self.measure(text);
+        let (pad_x, pad_y) = self.raster_padding();
+        (width.saturating_add(pad_x), height.saturating_add(pad_y))
+    }
+
     pub fn rasterize(&self, text: &str) -> (u32, u32, Vec<u8>) {
         self.try_rasterize(text).unwrap_or_else(|error| {
             log::warn!("PAL text rasterization rejected invalid dimensions: {error}");
@@ -401,7 +425,7 @@ impl PalFontSystem {
             return self.rasterize_markup(text);
         }
         let font_size = self.layout_font_size();
-        let (width, height) = self.native_size(text);
+        let (width, height) = self.raster_size(text);
         let length = (width as usize)
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
@@ -927,6 +951,7 @@ mod tests {
     fn effect_three_is_profile_specific_and_unknown_effects_draw_nothing() {
         for profile in [
             PalFontProfile::Koikake,
+            PalFontProfile::Standard,
             PalFontProfile::Totsulover,
             PalFontProfile::LocalizedReference,
         ] {

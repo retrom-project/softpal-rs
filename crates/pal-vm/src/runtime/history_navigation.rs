@@ -14,7 +14,7 @@ pub(super) struct HistoryNavigation {
 
 impl ScriptRuntime {
     pub(super) fn capture_history_checkpoint(&mut self, sprites: Option<&SpriteSystem>) {
-        if !self.input_registered_profile || !self.history_state.icons.config.secondary_enabled {
+        if !self.history_state.icons.config.secondary_enabled {
             return;
         }
         self.history_navigation.next_id = self.history_navigation.next_id.wrapping_add(1);

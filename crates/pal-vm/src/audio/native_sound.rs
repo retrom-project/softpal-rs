@@ -1,5 +1,6 @@
 //! PAL fades amplitude before conversion to decibels. Kira's built-in fades
 //! interpolate decibels, so ordinary PAL sounds need their own envelope.
+use super::inline_stream::InlineOggHandle;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 use kira::sound::{PlaybackState, Sound, SoundData};
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,11 +43,15 @@ pub(super) struct NativeSoundHandle {
 
 pub(super) enum InnerHandle {
     Static(StaticSoundHandle),
+    InlineStream(InlineOggHandle),
     #[cfg(not(target_arch = "wasm32"))]
     Stream(StreamingSoundHandle<FromFileError>),
 }
 impl From<StaticSoundHandle> for InnerHandle {
     fn from(handle: StaticSoundHandle) -> Self { Self::Static(handle) }
+}
+impl From<InlineOggHandle> for InnerHandle {
+    fn from(handle: InlineOggHandle) -> Self { Self::InlineStream(handle) }
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl From<StreamingSoundHandle<FromFileError>> for InnerHandle {
@@ -56,6 +61,7 @@ macro_rules! forward_control {
     ($self:ident, $method:ident $(, $arg:expr)*) => {
         match &$self.inner {
             InnerHandle::Static(handle) => handle.$method($($arg),*),
+            InnerHandle::InlineStream(handle) => handle.$method($($arg),*),
             #[cfg(not(target_arch = "wasm32"))]
             InnerHandle::Stream(handle) => handle.$method($($arg),*),
         }
@@ -65,6 +71,7 @@ macro_rules! forward_control_mut {
     ($self:ident, $method:ident $(, $arg:expr)*) => {
         match &mut $self.inner {
             InnerHandle::Static(handle) => handle.$method($($arg),*),
+            InnerHandle::InlineStream(handle) => handle.$method($($arg),*),
             #[cfg(not(target_arch = "wasm32"))]
             InnerHandle::Stream(handle) => handle.$method($($arg),*),
         }

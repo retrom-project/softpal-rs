@@ -22,20 +22,42 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<i32> {
     selected
 }
 
-pub(crate) fn load(root: &Path) -> Option<i32> {
-    let mut selected = None;
-    for entry in std::fs::read_dir(root).ok()?.flatten() {
+pub(crate) fn load_candidates(root: &Path) -> Vec<i32> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for entry in entries.flatten() {
         let path = entry.path();
-        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {continue;}
-        let metadata = entry.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {continue;}
-        let bytes = std::fs::read(&path).ok()?;
-        if !bytes.starts_with(b"MZ") {continue;}
-        let Some(value) = decode(&bytes) else {continue;};
-        if selected.is_some_and(|previous| previous != value) {return None;}
-        selected = Some(value);
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if !bytes.starts_with(b"MZ") {
+            continue;
+        }
+        let Some(value) = decode(&bytes) else {
+            continue;
+        };
+        if !values.contains(&value) {
+            values.push(value);
+        }
     }
-    selected
+    values.sort_unstable();
+    values
+}
+
+pub(crate) fn load(root: &Path) -> Option<i32> {
+    let candidates = load_candidates(root);
+    (candidates.len() == 1).then(|| candidates[0])
 }
 
 #[cfg(test)]

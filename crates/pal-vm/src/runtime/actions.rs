@@ -56,18 +56,10 @@ struct RunningSection {
 
 impl ActionSubsystemState {
     fn bank_count(&self) -> usize {
-        if self.extended {
-            16
-        } else {
-            8
-        }
+        self.banks.len()
     }
     fn line_limit(&self) -> usize {
-        if self.extended {
-            64
-        } else {
-            32
-        }
+        64
     }
     fn resolve(&self, id: i32) -> Option<usize> {
         let id = if id == -1 { self.active_id } else { id };
@@ -101,9 +93,20 @@ impl ScriptRuntime {
     pub(super) fn dispatch_action(
         &mut self,
         index: u16,
+        sprites: Option<&mut SpriteSystem>,
+    ) -> ExtCallOutcome {
+        self.dispatch_action_with_arity(index, None, sprites)
+    }
+
+    pub(super) fn dispatch_action_with_arity(
+        &mut self,
+        index: u16,
+        script_arity: Option<usize>,
         mut sprites: Option<&mut SpriteSystem>,
     ) -> ExtCallOutcome {
-        if let Some((kind, arity)) = entry_kind(index) {
+        if let Some((kind, default_arity)) = entry_kind(index) {
+            let legacy_2d = default_arity == 6 && script_arity == Some(5);
+            let arity = if legacy_2d { 5 } else { default_arity };
             // Native checks the line and capacity before consuming the tail.
             let Some(line_id) = self.pop_ext_args(1).first().copied() else {
                 return ExtCallOutcome::Block;
@@ -127,6 +130,10 @@ impl ScriptRuntime {
                 return ExtCallOutcome::Block;
             }
             let duration = args.pop().unwrap() as u32;
+            if legacy_2d {
+                // Legacy 2D action entries omit the trailing z axis before duration.
+                args.push(0);
+            }
             if kind == 15 && self.action_state.extended {
                 for value in &mut args[1..4] {
                     *value = (*value as f32 * 1.5) as i32;
@@ -686,8 +693,10 @@ impl ScriptRuntime {
         let (w, h) = self.logical_size();
         let (nw, nh) = if self.action_state.extended {
             (1920.0, 1080.0)
-        } else {
+        } else if (w, h) == (1920, 1080) {
             (1280.0, 720.0)
+        } else {
+            (w.max(1) as f32, h.max(1) as f32)
         };
         let (px, py) = projection.unwrap_or((1.0, 1.0));
         delta.position[0] *= w as f32 / nw / px;
@@ -1178,5 +1187,25 @@ mod tests {
         // the last finite cycle, so its unstarted final callback runs once.
         assert_eq!(sprites.get(handle).unwrap().info().position.x, 40.0);
         assert_eq!(vm.action_state.banks[0].mode, 0);
+    }
+
+    #[test]
+    fn non_extended_scripts_can_use_bank_eight_and_high_line_indices() {
+        let (mut vm, mut sprites, handle) = fixture();
+        assert!(!vm.action_state.extended);
+        assert!(matches!(
+            call(&mut vm, &mut sprites, 23, &[8]),
+            ExtCallOutcome::Value(0)
+        ));
+        assert_eq!(vm.action_state.active_id, 8);
+        call(&mut vm, &mut sprites, 5, &[45, 0, -215, 0, 0, 250]);
+        call(&mut vm, &mut sprites, 8, &[44, 0, -255, 250]);
+        call(&mut vm, &mut sprites, 0, &[-1, 250]);
+        vm.advance_actions(&mut sprites);
+        vm.set_pal_time(250);
+        vm.advance_actions(&mut sprites);
+        let sprite = sprites.get(handle).unwrap();
+        assert_eq!(sprite.position.x, -215.0);
+        assert_eq!(sprite.color.alpha(), 0);
     }
 }

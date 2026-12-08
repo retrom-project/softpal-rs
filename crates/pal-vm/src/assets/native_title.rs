@@ -3,9 +3,9 @@ use super::native_profile::{dword, word};
 use pal_asset::vfs;
 use std::path::Path;
 
-pub(super) fn argument_count(root: &Path) -> usize {
+pub(super) fn argument_count_opt(root: &Path) -> Option<usize> {
     let Ok(entries) = std::fs::read_dir(root) else {
-        return 2;
+        return None;
     };
     let mut selected = None;
     for entry in entries.flatten() {
@@ -27,12 +27,16 @@ pub(super) fn argument_count(root: &Path) -> usize {
         };
         if let Some(count) = title_wrapper_arity(&bytes) {
             if selected.is_some_and(|previous| previous != count) {
-                return 2;
+                return None;
             }
             selected = Some(count);
         }
     }
-    selected.unwrap_or(2)
+    selected
+}
+
+pub(super) fn argument_count(root: &Path) -> usize {
+    argument_count_opt(root).unwrap_or(2)
 }
 
 struct Section {

@@ -138,7 +138,8 @@ def build(output):
                'sena_host_destroy','sena_host_audio_sink','sena_audio_render_i16','sena_audio_sink_destroy',
                'sena_host_set_scene_rendering','sena_host_set_sound_api','sena_host_scene_texture_count','sena_host_scene_draw_count',
                'sena_host_scene_texture','sena_host_scene_draw','sena_host_scene_clear_color','sena_host_scene_rasterize']
-    exports += ['sena_host_set_scene_gpu_crossfades', 'sena_host_scene_crossfade_count', 'sena_host_scene_crossfade']
+    exports += ['sena_host_set_scene_gpu_crossfades', 'sena_host_scene_crossfade_count', 'sena_host_scene_crossfade',
+                'sena_host_enable_bgm_sink', 'sena_host_bgm_revision', 'sena_host_bgm_bus_gain']
     flags += ['-sEXPORTED_FUNCTIONS=' + json.dumps(['_' + name for name in exports], separators=(',', ':')),
               '--js-library=' + str(ROOT / 'platform/retrom/library.js'), '-sNO_EXIT_RUNTIME=1']
     native = ROOT / 'build/retrom/softpal-engine.mjs'

@@ -18,8 +18,9 @@ pub struct StreamAsset {
 
 impl StreamAsset {
     pub fn new(bytes: &[u8]) -> anyhow::Result<Self> {
-        anyhow::ensure!(bytes.starts_with(b"OggS"), "streaming PAL asset is not Ogg");
-        let encoded: Arc<[u8]> = Arc::from(bytes);
+        let (ogg, _) = super::unwrap_ogg_bytes(bytes)
+            .ok_or_else(|| anyhow::anyhow!("streaming PAL asset is not Ogg"))?;
+        let encoded: Arc<[u8]> = Arc::from(ogg);
         let mut frame_count = 0usize;
         let sample_rate = decode::visit_frames(encoded.clone(), |frames| {
             frame_count = frame_count.checked_add(frames.len())
@@ -27,7 +28,7 @@ impl StreamAsset {
             Ok(())
         })?;
         anyhow::ensure!(frame_count != 0, "streaming audio contains no frames");
-        let source_format = source_format::describe_decoded_source(bytes, sample_rate, frame_count)?;
+        let source_format = source_format::describe_decoded_source(ogg, sample_rate, frame_count)?;
         Ok(Self { encoded, sample_rate, frame_count, source_format })
     }
 

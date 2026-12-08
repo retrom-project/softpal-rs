@@ -37,21 +37,23 @@ impl ScriptRuntime {
         sprites: &mut SpriteSystem,
         rebuilt: bool,
         wait_mark: Option<(u32, u32, Vec<u8>, u32, u32)>,
+        text_priority: i32,
     ) {
         let Some(cache) = &self.text_state.render_cache else { return; };
-        let priority = adv_text_render_priority(self.sprite_priority_cursor);
+        let base_priority = adv_text_render_priority(self.sprite_priority_cursor);
+        let wait_priority = text_priority.saturating_add(1);
         if let Some(handle) = self.text_state.base_sprite {
             if rebuilt {
                 sprites.replace_sprite_surface(handle, cache.panel_width, cache.panel_height,
                     cache.panel_rgba.clone(), "adv:base".to_owned());
                 sprites.set_pos(handle, cache.sprite_x, cache.sprite_y, 0);
             }
-            sprites.set_priority(handle, priority);
+            sprites.set_priority(handle, base_priority);
             sprites.view_ctrl(handle, true);
         } else {
             self.text_state.base_sprite = sprites.create_rgba_sprite(
                 cache.panel_width, cache.panel_height, cache.panel_rgba.clone(),
-                PalVec3::new(cache.sprite_x, cache.sprite_y, 0), priority, "adv:base");
+                PalVec3::new(cache.sprite_x, cache.sprite_y, 0), base_priority, "adv:base");
         }
         if let Some((width, height, rgba, x, y)) = wait_mark {
             let x = cache.sprite_x.saturating_add(cache.text_origin_x.saturating_add(x) as i32);
@@ -59,11 +61,11 @@ impl ScriptRuntime {
             if let Some(handle) = self.text_state.wait_sprite {
                 sprites.replace_sprite_surface(handle, width, height, rgba, "adv:wait".to_owned());
                 sprites.set_pos(handle, x, y, 0);
-                sprites.set_priority(handle, priority.saturating_add(2));
+                sprites.set_priority(handle, wait_priority);
                 sprites.view_ctrl(handle, true);
             } else {
                 self.text_state.wait_sprite = sprites.create_rgba_sprite(width, height, rgba,
-                    PalVec3::new(x, y, 0), priority.saturating_add(2), "adv:wait");
+                    PalVec3::new(x, y, 0), wait_priority, "adv:wait");
             }
         } else if let Some(handle) = self.text_state.wait_sprite {
             sprites.view_ctrl(handle, false);

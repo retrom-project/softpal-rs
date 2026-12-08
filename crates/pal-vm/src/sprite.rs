@@ -1240,6 +1240,97 @@ impl SpriteSystem {
         )
     }
 
+    /// Separable box blur (`sp_boxblur` / `3:63`): copies `src` surface pixels,
+    /// applies horizontal and vertical box filters with radius `(rx, ry)`, and
+    /// writes the blurred image into `dst` (replacing its surface).
+    pub fn box_blur(&mut self, dst: SpriteHandle, src: SpriteHandle, rx: i32, ry: i32) -> bool {
+        let Some(src_surface_id) = self.get(src).map(|s| s.surface) else {
+            return false;
+        };
+        let Some((w, h, pixels)) = self.surface(src_surface_id).map(|surface| {
+            let tex = surface.to_scene_texture();
+            (tex.width as usize, tex.height as usize, tex.pixels.to_vec())
+        }) else {
+            return false;
+        };
+        if w == 0 || h == 0 || pixels.len() < w * h * 4 {
+            return false;
+        }
+        let rx = rx.clamp(0, (w as i32 - 1).max(0)) as usize;
+        let ry = ry.clamp(0, (h as i32 - 1).max(0)) as usize;
+        let mut temp = vec![0u8; w * h * 4];
+        if rx == 0 {
+            temp.copy_from_slice(&pixels[..w * h * 4]);
+        } else {
+            let diam = (2 * rx + 1) as u32;
+            for y in 0..h {
+                let row = y * w * 4;
+                let mut sum = [0u32; 4];
+                for offset in 0..=rx {
+                    let x_l = 0usize;
+                    let x_r = offset.min(w - 1);
+                    for c in 0..4 {
+                        sum[c] += pixels[row + x_r * 4 + c] as u32;
+                        if offset > 0 {
+                            sum[c] += pixels[row + x_l * 4 + c] as u32;
+                        }
+                    }
+                }
+                for x in 0..w {
+                    let out = row + x * 4;
+                    for c in 0..4 {
+                        temp[out + c] = (sum[c] / diam) as u8;
+                    }
+                    let rem_x = x.saturating_sub(rx);
+                    let add_x = (x + rx + 1).min(w - 1);
+                    for c in 0..4 {
+                        sum[c] = sum[c] + pixels[row + add_x * 4 + c] as u32
+                            - pixels[row + rem_x * 4 + c] as u32;
+                    }
+                }
+            }
+        }
+        let out = if ry == 0 {
+            temp
+        } else {
+            let mut blurred = vec![0u8; w * h * 4];
+            let diam = (2 * ry + 1) as u32;
+            let stride = w * 4;
+            for x in 0..w {
+                let col = x * 4;
+                let mut sum = [0u32; 4];
+                for offset in 0..=ry {
+                    let y_t = 0usize;
+                    let y_b = offset.min(h - 1);
+                    for c in 0..4 {
+                        sum[c] += temp[y_b * stride + col + c] as u32;
+                        if offset > 0 {
+                            sum[c] += temp[y_t * stride + col + c] as u32;
+                        }
+                    }
+                }
+                for y in 0..h {
+                    let dst_idx = y * stride + col;
+                    for c in 0..4 {
+                        blurred[dst_idx + c] = (sum[c] / diam) as u8;
+                    }
+                    let rem_y = y.saturating_sub(ry);
+                    let add_y = (y + ry + 1).min(h - 1);
+                    for c in 0..4 {
+                        sum[c] = sum[c] + temp[add_y * stride + col + c] as u32
+                            - temp[rem_y * stride + col + c] as u32;
+                    }
+                }
+            }
+            blurred
+        };
+        let source_name = self
+            .get(dst)
+            .map(|s| s.source_name.clone())
+            .unwrap_or_else(|| "boxblur".to_owned());
+        self.replace_sprite_surface(dst, w as u32, h as u32, out, source_name)
+    }
+
     pub fn paint(&mut self, handle: SpriteHandle, x: i32, y: i32, color: PalColor) -> bool {
         let Some(surface_id) = self.get(handle).map(|sprite| sprite.surface) else {
             return false;
