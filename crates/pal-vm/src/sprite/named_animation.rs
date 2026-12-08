@@ -7,6 +7,12 @@ enum Op {
     Commit,
     Wait(u32),
     Move([i32; 3], u32, u8),
+    MoveTo {
+        target: [i32; 3],
+        has_z: bool,
+        duration: u32,
+        mode: u8,
+    },
     Rotate([i32; 3], u32),
     Scale(i32, u32),
     Alpha(i32, u32),
@@ -29,6 +35,10 @@ pub(super) struct NamedAnimation {
     forever: bool,
     ended: bool,
     commit: bool,
+    animates_pos: bool,
+    animates_scale: bool,
+    animates_alpha: bool,
+    animates_rotate: bool,
     base: [f32; 8],
     settled: [f32; 8],
     lanes: Vec<Lane>,
@@ -42,6 +52,11 @@ fn word(bytes: &[u8], pc: &mut usize) -> Option<u32> {
 
 impl NamedAnimation {
     fn parse(bytes: &[u8], sprite: &PalSprite) -> Option<Self> {
+        Self::parse_with_move_coords(bytes, sprite, 3)
+            .or_else(|| Self::parse_with_move_coords(bytes, sprite, 2))
+    }
+
+    fn parse_with_move_coords(bytes: &[u8], sprite: &PalSprite, move_coords: usize) -> Option<Self> {
         if bytes.len() < 5 || bytes.len() > 4 * 1024 * 1024 {
             return None;
         }
@@ -58,11 +73,13 @@ impl NamedAnimation {
                 0x13 => Op::Commit,
                 0x01 | 0xfe => Op::Wait(word(bytes, &mut pc)?),
                 0x00 | 0x0e | 0x0f | 0x12 => {
-                    let delta = [
-                        word(bytes, &mut pc)? as i32,
-                        word(bytes, &mut pc)? as i32,
-                        word(bytes, &mut pc)? as i32,
-                    ];
+                    let x = word(bytes, &mut pc)? as i32;
+                    let y = word(bytes, &mut pc)? as i32;
+                    let z = if move_coords >= 3 {
+                        word(bytes, &mut pc)? as i32
+                    } else {
+                        0
+                    };
                     let duration = word(bytes, &mut pc)?.max(1);
                     let mode = match opcode {
                         0x0e => 1,
@@ -70,7 +87,30 @@ impl NamedAnimation {
                         0x12 => 4,
                         _ => 0,
                     };
-                    Op::Move(delta, duration, mode)
+                    Op::Move([x, y, z], duration, mode)
+                }
+                0x11 => {
+                    let mode_word = word(bytes, &mut pc)?;
+                    let x = word(bytes, &mut pc)? as i32;
+                    let y = word(bytes, &mut pc)? as i32;
+                    let (z, has_z) = if move_coords >= 3 {
+                        (word(bytes, &mut pc)? as i32, true)
+                    } else {
+                        (0, false)
+                    };
+                    let duration = word(bytes, &mut pc)?.max(1);
+                    let mode = match mode_word {
+                        1 => 1,
+                        2 => 2,
+                        4 => 4,
+                        _ => 0,
+                    };
+                    Op::MoveTo {
+                        target: [x, y, z],
+                        has_z,
+                        duration,
+                        mode,
+                    }
                 }
                 0x04 => {
                     let delta = [
@@ -116,6 +156,12 @@ impl NamedAnimation {
         {
             return None;
         }
+        let animates_pos = code
+            .values()
+            .any(|(op, _)| matches!(op, Op::Move(..) | Op::MoveTo { .. }));
+        let animates_scale = code.values().any(|(op, _)| matches!(op, Op::Scale(..)));
+        let animates_alpha = code.values().any(|(op, _)| matches!(op, Op::Alpha(..)));
+        let animates_rotate = code.values().any(|(op, _)| matches!(op, Op::Rotate(..)));
         Some(Self {
             code,
             pc: entry,
@@ -124,6 +170,10 @@ impl NamedAnimation {
             forever: false,
             ended: false,
             commit: false,
+            animates_pos,
+            animates_scale,
+            animates_alpha,
+            animates_rotate,
             base: [
                 sprite.position.x,
                 sprite.position.y,
@@ -166,6 +216,24 @@ impl NamedAnimation {
                 }
                 Op::Jump(target) => self.pc = target,
                 Op::End => self.ended = true,
+                Op::MoveTo {
+                    target,
+                    has_z,
+                    duration,
+                    mode,
+                } => {
+                    let dx = target[0] - (self.base[0] + self.settled[0]).round() as i32;
+                    let dy = target[1] - (self.base[1] + self.settled[1]).round() as i32;
+                    let dz = if has_z {
+                        target[2] - (self.base[2] + self.settled[2]).round() as i32
+                    } else {
+                        0
+                    };
+                    self.lanes.push(Lane {
+                        op: Op::Move([dx, dy, dz], duration, mode),
+                        start: self.due,
+                    });
+                }
                 _ => self.lanes.push(Lane {
                     op,
                     start: self.due,
@@ -254,10 +322,18 @@ impl SpriteSystem {
             if self.get(handle).is_none() {
                 continue;
             }
-            self.set_pos_float(handle, x, y, z);
-            self.set_scale_direct(handle, scale.max(0.01));
-            self.set_rotate_ex(handle, rx, ry, rz);
-            self.set_alpha_direct(handle, alpha.clamp(0.0, 255.0) as u8);
+            if animation.animates_pos {
+                self.set_pos_float(handle, x, y, z);
+            }
+            if animation.animates_scale {
+                self.set_scale_direct(handle, scale.max(0.01));
+            }
+            if animation.animates_rotate {
+                self.set_rotate_ex(handle, rx, ry, rz);
+            }
+            if animation.animates_alpha {
+                self.set_alpha_direct(handle, alpha.clamp(0.0, 255.0) as u8);
+            }
             if !animation.ended {
                 self.named_animations.insert(handle, animation);
             }
@@ -353,5 +429,73 @@ mod tests {
         assert!(system.play_named_animation(handle, &script()));
         system.release(handle);
         assert_eq!(system.motion_entry_count(), 0);
+    }
+
+    #[test]
+    fn parses_two_coordinate_move_and_absolute_move_to_programs() {
+        let (mut system, handle) = sprites();
+        // 2D move program: commit, move dx=-200 dy=0 over 500ms, wait 500ms, end.
+        let mut bytes = vec![0xfd, 0x13, 0x12];
+        for word in [-200i32, 0, 500] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.push(0xfe);
+        bytes.extend(500u32.to_le_bytes());
+        bytes.push(0xff);
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+
+        assert!(system.play_named_animation(handle, &bytes));
+        system.advance_motion_entries(500);
+        assert_eq!(system.get(handle).unwrap().position.x, -190.0);
+        assert_eq!(system.get(handle).unwrap().position.y, 20.0);
+
+        // 2D absolute MoveTo (opcode 0x11): commit, move to (776, 452) over 300ms, wait 300ms, end.
+        let mut abs = vec![0xfd, 0x13, 0x11];
+        for word in [2i32, 776, 452, 300] {
+            abs.extend(word.to_le_bytes());
+        }
+        abs.push(0xfe);
+        abs.extend(300u32.to_le_bytes());
+        abs.push(0xff);
+        abs.extend(0u32.to_le_bytes());
+        abs.extend(0u32.to_le_bytes());
+
+        assert!(system.play_named_animation(handle, &abs));
+        system.advance_motion_entries(300);
+        assert_eq!(system.get(handle).unwrap().position.x, 776.0);
+        assert_eq!(system.get(handle).unwrap().position.y, 452.0);
+    }
+
+    #[test]
+    fn scale_only_named_animation_preserves_external_position_updates() {
+        let (mut system, handle) = sprites();
+        // Looping scale-only animation (like REC_NEW.ANI): marker, scale -30 over 1000ms, wait 1000ms,
+        // scale +30 over 1000ms, wait 1000ms, jump 0, end.
+        let mut bytes = vec![0xfd, 0x02];
+        bytes.extend((-30i32).to_le_bytes());
+        bytes.extend(1000u32.to_le_bytes());
+        bytes.push(0xfe);
+        bytes.extend(1000u32.to_le_bytes());
+        bytes.push(0x02);
+        bytes.extend(30i32.to_le_bytes());
+        bytes.extend(1000u32.to_le_bytes());
+        bytes.push(0xfe);
+        bytes.extend(1000u32.to_le_bytes());
+        bytes.push(0x0a);
+        bytes.extend(0u32.to_le_bytes());
+        bytes.push(0xff);
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+
+        assert!(system.play_named_animation(handle, &bytes));
+        // Script repositions sprite after attaching the scale-only animation.
+        assert!(system.set_pos(handle, 260, 125, 0));
+        system.advance_motion_entries(500);
+        let sprite = system.get(handle).unwrap();
+        assert_eq!(sprite.position.x, 260.0);
+        assert_eq!(sprite.position.y, 125.0);
+        assert!((sprite.scale - 0.85).abs() < 0.02, "scale={}", sprite.scale);
     }
 }

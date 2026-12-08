@@ -12,7 +12,7 @@ pub fn frame_to_rgba_bt601_limited(frame: &Frame, out_rgba: &mut [u8]) {
     }
 
     let (cx, cy) = frame.chroma_shifts();
-    let w_uv = frame.width >> cx;
+    let w_uv = (frame.width + ((1 << cx) - 1)) >> cx;
 
     for y in 0..frame.height {
         let y_row = &frame.data_y[y * frame.linesize_y..][..frame.width];

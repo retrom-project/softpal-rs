@@ -260,7 +260,9 @@ impl ScriptRuntime {
     ) {
         let config = self.history_state.icons.config.clone();
         let mut visible = Vec::new();
-        if self.history_state.active && assets.registered_softpal {
+        if self.history_state.active
+            && (assets.registered_softpal || config.face_enabled || config.secondary_enabled)
+        {
             let (start, end, tops) = self.history_visible_window(assets, nls);
             let cache = self.history_state.layout_cache.as_ref().unwrap();
             let [left, top, _, _] = self.history_state.rect;
@@ -409,6 +411,8 @@ impl ScriptRuntime {
             self.create_button_from_name(
                 &[icon.group, icon.index, 0, icon.click, icon.hover, 0, 1],
                 name,
+                None,
+                None,
                 resources.as_deref_mut(),
                 Some(sprites),
             );

@@ -9,6 +9,7 @@ pub struct EngineStartupConfig {
     pub config_dat: Option<ConfigDat>,
     pub system_dat: Option<SystemDat>,
     pub system_ini: Option<IniFile>,
+    pub inferred_logical_size: Option<(u32, u32)>,
 }
 
 impl EngineStartupConfig {
@@ -17,6 +18,7 @@ impl EngineStartupConfig {
             config_dat: ConfigDat::load_optional(root)?,
             system_dat: SystemDat::load_optional(root)?,
             system_ini: load_system_ini(root, nls)?,
+            inferred_logical_size: None,
         })
     }
 
@@ -33,6 +35,7 @@ impl EngineStartupConfig {
             config_dat: optional(ConfigDat::FILE_NAME)?.map(|bytes| ConfigDat::parse(PathBuf::from(ConfigDat::FILE_NAME), &bytes)).transpose()?,
             system_dat: optional(SystemDat::FILE_NAME)?.map(|bytes| SystemDat::parse(PathBuf::from(SystemDat::FILE_NAME), &bytes)).transpose()?,
             system_ini: optional("SYSTEM.INI")?.map(|bytes| parse_system_ini(&bytes, nls)).transpose()?,
+            inferred_logical_size: None,
         })
     }
 
@@ -56,7 +59,10 @@ impl EngineStartupConfig {
     }
 
     pub fn logical_size(&self, fallback_width: u32, fallback_height: u32) -> (u32, u32) {
-        ini_graphics_size(self.system_ini.as_ref(), fallback_width, fallback_height)
+        let (fb_width, fb_height) = self
+            .inferred_logical_size
+            .unwrap_or((fallback_width, fallback_height));
+        ini_graphics_size(self.system_ini.as_ref(), fb_width, fb_height)
     }
 }
 
@@ -285,6 +291,42 @@ impl std::str::FromStr for TextLang {
 
 /// All sections of an INI file, keyed by lowercased section name.
 pub type IniFile = BTreeMap<String, IniSection>;
+
+pub fn ini_explicit_graphics_size(ini: Option<&IniFile>) -> Option<(u32, u32)> {
+    let section = ini?.get("graphics")?;
+    let width = section
+        .get("def_cg_width")
+        .and_then(|value| value.as_int())
+        .filter(|value| *value > 0)
+        .and_then(|value| u32::try_from(value).ok())?;
+    let height = section
+        .get("def_cg_height")
+        .and_then(|value| value.as_int())
+        .filter(|value| *value > 0)
+        .and_then(|value| u32::try_from(value).ok())?;
+    Some((width, height))
+}
+
+/// Infer the release's native logical canvas size from standard full-screen UI
+/// background images when neither loose nor archived `SYSTEM.INI` defines
+/// `[graphics]` dimensions (e.g. older 800x600 / 960x600 releases whose size
+/// was compiled into their native executable).
+pub fn infer_logical_size_from_resources(
+    resources: &mut pal_asset::ResourceManager,
+) -> Option<(u32, u32)> {
+    const CANDIDATES: &[&str] = &["SYS_BASE.PGD", "TITLE_BASE.PGD", "TITLE_BASE00.PGD"];
+    for name in CANDIDATES {
+        let Ok(asset) = resources.open(name) else {
+            continue;
+        };
+        if let Some((width, height)) = crate::image::probe_image_dimensions(&asset.bytes) {
+            if (640..=3840).contains(&width) && (480..=2160).contains(&height) {
+                return Some((width, height));
+            }
+        }
+    }
+    None
+}
 
 pub fn ini_graphics_size(
     ini: Option<&IniFile>,

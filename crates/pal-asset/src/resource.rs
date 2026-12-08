@@ -28,6 +28,7 @@ pub struct ResourceManager {
     nls: Nls,
     archive_nls: Nls,
     overlay_roots: Vec<PathBuf>,
+    overlay_indices: Vec<HashMap<String, PathBuf>>,
     paths: Vec<String>,
     pacs: HashMap<PathBuf, PacArchive>,
     language_archive: Option<String>,
@@ -41,6 +42,7 @@ impl ResourceManager {
             nls,
             archive_nls: Nls::ShiftJis,
             overlay_roots: Vec::new(),
+            overlay_indices: Vec::new(),
             paths: Vec::new(),
             pacs: HashMap::new(),
             language_archive: None,
@@ -90,6 +92,7 @@ impl ResourceManager {
     ) -> Result<Self> {
         let mut manager = Self::new(root, nls);
         manager.overlay_roots = overlay_roots.to_vec();
+        manager.overlay_indices = overlay_roots.iter().map(|dir| index_overlay_root(dir)).collect();
         manager.language_archive = language_archive.map(str::to_owned);
         manager.last_path_wins = last_path_wins;
         manager.select_archive_profile(0)?;
@@ -151,7 +154,25 @@ impl ResourceManager {
         &self.root
     }
 
-    pub fn has_overlays(&self) -> bool { !self.overlay_roots.is_empty() }
+    pub fn has_overlays(&self) -> bool {
+        !self.overlay_roots.is_empty()
+    }
+
+    pub fn is_from_overlay(&self, source: &AssetSource) -> bool {
+        let path = match source {
+            AssetSource::Loose { path } => path,
+            AssetSource::Pac { pac_path, .. } => pac_path,
+        };
+        self.overlay_roots.iter().any(|root| path.starts_with(root))
+    }
+
+    pub fn open_overlay_only(&mut self, name: &str) -> Result<Option<LoadedAsset>> {
+        if self.overlay_roots.is_empty() || is_metadata_path(name) || unsafe_relative(name) {
+            return Ok(None);
+        }
+        let key = make_pac_key(name, self.archive_nls)?;
+        self.open_overlay(name, &key)
+    }
 
     pub fn nls(&self) -> Nls {
         self.nls
@@ -217,9 +238,15 @@ impl ResourceManager {
 
     pub fn open_decrypting(&mut self, name: &str) -> Result<LoadedAsset> {
         let mut asset = self.open(name)?;
-        // Loose files are already decrypted by the PAC unpacker; only PAC-sourced
-        // data carries the raw (encrypted) payload and needs the dollar-file transform.
-        if matches!(asset.source, AssetSource::Pac { .. }) {
+        // Loose files and legacy PAC v1 archives store '$' tables in plaintext;
+        // only PAC v2 archives carry the encrypted dollar-file payload.
+        let needs_decrypt = match &asset.source {
+            AssetSource::Pac { pac_path, .. } => {
+                !self.pacs.get(pac_path).is_some_and(PacArchive::is_legacy_v1)
+            }
+            AssetSource::Loose { .. } => false,
+        };
+        if needs_decrypt {
             decrypt_pal_dollar_file(name, &mut asset.bytes)?;
         }
         Ok(asset)
@@ -230,30 +257,61 @@ impl ResourceManager {
     }
 
     fn open_overlay(&mut self, name: &str, key: &PacKey) -> Result<Option<LoadedAsset>> {
-        let mut paths = self.paths.clone();
-        if self.last_path_wins { paths.reverse(); }
-        let roots = self.overlay_roots.clone();
+        if self.overlay_roots.is_empty() {
+            return Ok(None);
+        }
         // All loose resources win over every active archive, including archives
         // in a higher-priority layer. The original mount is considered last.
-        for root in &roots {
-            for base in std::iter::once("").chain(paths.iter().map(String::as_str)) {
-                if unsafe_relative(base) { continue; }
+        for (root, index) in self.overlay_roots.iter().zip(self.overlay_indices.iter()) {
+            for base in std::iter::once("").chain(ordered_paths(&self.paths, self.last_path_wins)) {
+                if unsafe_relative(base) {
+                    continue;
+                }
+                if let Some(lookup_key) = overlay_lookup_key(base, name) {
+                    if let Some(path) = index.get(&lookup_key) {
+                        if vfs::is_file(path) {
+                            return Ok(Some(LoadedAsset {
+                                name: name.to_owned(),
+                                bytes: vfs::read_all(path)?,
+                                source: AssetSource::Loose { path: path.clone() },
+                            }));
+                        }
+                    }
+                }
                 let loose = join_pal_path(&join_pal_path(root, base), name);
                 if vfs::is_file(&loose) {
-                    return Ok(Some(LoadedAsset { name: name.to_owned(), bytes: vfs::read_all(&loose)?,
-                        source: AssetSource::Loose { path: loose } }));
+                    return Ok(Some(LoadedAsset {
+                        name: name.to_owned(),
+                        bytes: vfs::read_all(&loose)?,
+                        source: AssetSource::Loose { path: loose },
+                    }));
                 }
             }
         }
-        for root in &roots {
-            for base in &paths {
-                if unsafe_relative(base) { continue; }
-                let pac_path = append_pac_extension(&join_pal_path(root, base));
-                if !vfs::is_file(&pac_path) { continue; }
-                if let Some(bytes) = self.ensure_pac_loaded(&pac_path)?.read_key(key)? {
-                    return Ok(Some(LoadedAsset { name: name.to_owned(), bytes,
-                        source: AssetSource::Pac { pac_path, key: *key } }));
+        let mut pac_candidates = Vec::new();
+        for (root, index) in self.overlay_roots.iter().zip(self.overlay_indices.iter()) {
+            for base in ordered_paths(&self.paths, self.last_path_wins) {
+                if unsafe_relative(base) {
+                    continue;
                 }
+                let pac_path = overlay_lookup_key("", &format!("{base}.pac"))
+                    .and_then(|lookup_key| index.get(&lookup_key).cloned())
+                    .unwrap_or_else(|| append_pac_extension(&join_pal_path(root, base)));
+                if vfs::is_file(&pac_path) {
+                    pac_candidates.push(pac_path);
+                }
+            }
+        }
+        for pac_path in pac_candidates {
+            if let Some(bytes) = self.ensure_pac_loaded(&pac_path)?.read_key(key)? {
+                return Ok(Some(LoadedAsset {
+                    name: name.to_owned(),
+                    bytes,
+                    source: AssetSource::Pac {
+                        pac_path,
+                        key: *key,
+                    },
+                }));
             }
         }
         Ok(None)
@@ -381,4 +439,166 @@ fn unsafe_relative(path: &str) -> bool {
 
 fn is_metadata_path(path: &str) -> bool {
     path.split(['/', '\\']).any(|part| part.eq_ignore_ascii_case(".retrom"))
+}
+
+fn ordered_paths<'a>(paths: &'a [String], reversed: bool) -> Box<dyn Iterator<Item = &'a str> + 'a> {
+    if reversed {
+        Box::new(paths.iter().rev().map(String::as_str))
+    } else {
+        Box::new(paths.iter().map(String::as_str))
+    }
+}
+
+fn overlay_lookup_key(base: &str, name: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for segment in [base, name] {
+        for part in segment.split(['/', '\\']) {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." || part.eq_ignore_ascii_case(".retrom") {
+                return None;
+            }
+            parts.push(part.to_lowercase());
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn index_overlay_root(root: &Path) -> HashMap<String, PathBuf> {
+    const MAX_DEPTH: usize = 32;
+    const MAX_ENTRIES: usize = 65_536;
+    let mut out = HashMap::new();
+    let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        if depth > MAX_DEPTH || out.len() >= MAX_ENTRIES {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = entries.flatten().collect();
+        children.sort_by_key(|entry| entry.file_name());
+        for entry in children {
+            if out.len() >= MAX_ENTRIES {
+                break;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if name_str.eq_ignore_ascii_case(".retrom") {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let lower = name_str.to_lowercase();
+            let key = if prefix.is_empty() {
+                lower
+            } else {
+                format!("{prefix}/{lower}")
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push((path, key, depth + 1));
+            } else if file_type.is_file() {
+                out.entry(key).or_insert(path);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn index_overlay_root(_root: &Path) -> HashMap<String, PathBuf> {
+    HashMap::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_decrypting_leaves_legacy_pac_v1_dollar_files_plaintext() {
+        let payload = b"$POINT_LIST_0123456789abcdef";
+        let record_base = 0x02 + 255 * 4;
+        let data_offset = record_base + 40;
+        let mut pac_bytes = vec![0u8; data_offset + payload.len()];
+        pac_bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+        let bucket_off = 0x02 + (b'P' as usize) * 4;
+        pac_bytes[bucket_off..bucket_off + 2].copy_from_slice(&0u16.to_le_bytes());
+        pac_bytes[bucket_off + 2..bucket_off + 4].copy_from_slice(&1u16.to_le_bytes());
+        pac_bytes[record_base..record_base + 9].copy_from_slice(b"POINT.DAT");
+        pac_bytes[record_base + 32..record_base + 36]
+            .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        pac_bytes[record_base + 36..record_base + 40]
+            .copy_from_slice(&(data_offset as u32).to_le_bytes());
+        pac_bytes[data_offset..].copy_from_slice(payload);
+
+        let dir = std::env::temp_dir().join(format!("pal-asset-v1-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data.pac"), &pac_bytes).unwrap();
+
+        let mut manager = ResourceManager::new(&dir, Nls::ShiftJis);
+        manager.add_path("data");
+        let loaded = manager.open_decrypting("POINT.DAT").expect("opens POINT.DAT");
+        assert_eq!(loaded.bytes, payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlay_resolves_case_insensitively_and_stays_isolated_without_overlay_roots() {
+        let dir = std::env::temp_dir().join(format!(
+            "pal-asset-overlay-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let patch_root = dir.join(".retrom/patches/cn");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(patch_root.join("tip")).unwrap();
+        std::fs::write(dir.join("data/archive.dat"), b"movie|system").unwrap();
+        std::fs::write(dir.join("data/Text.dat"), b"base-text").unwrap();
+        std::fs::write(patch_root.join("ARCHIVE.DAT"), b"movie|system|tip").unwrap();
+        std::fs::write(patch_root.join("TEXT.DAT"), b"patch-text").unwrap();
+        std::fs::write(patch_root.join("CHS.TBL"), b"tbl-bytes").unwrap();
+        std::fs::write(patch_root.join("tip/TIP_01.PGD"), b"patch-tip").unwrap();
+
+        let mut base = ResourceManager::bootstrap(&dir, Nls::ShiftJis).unwrap();
+        assert!(!base.has_overlays());
+        let base_text = base.open("Text.dat").unwrap();
+        assert_eq!(base_text.bytes, b"base-text");
+        assert!(!base.is_from_overlay(&base_text.source));
+        assert!(base.open_overlay_only("CHS.TBL").unwrap().is_none());
+        assert!(base.open("TIP_01.PGD").is_err());
+
+        let mut patched = ResourceManager::bootstrap_with_overlays(
+            &dir,
+            Nls::Utf8,
+            None,
+            false,
+            std::slice::from_ref(&patch_root),
+        )
+        .unwrap();
+        assert!(patched.has_overlays());
+        let patched_text = patched.open("Text.dat").unwrap();
+        assert_eq!(patched_text.bytes, b"patch-text");
+        assert!(patched.is_from_overlay(&patched_text.source));
+        let tbl = patched.open_overlay_only("chs.tbl").unwrap().expect("opens CHS.TBL");
+        assert_eq!(tbl.bytes, b"tbl-bytes");
+        let tip = patched.open("tip_01.pgd").unwrap();
+        assert_eq!(tip.bytes, b"patch-tip");
+        assert!(patched.is_from_overlay(&tip.source));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

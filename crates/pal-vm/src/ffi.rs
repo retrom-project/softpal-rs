@@ -1200,6 +1200,34 @@ pub extern "C" fn sena_host_audio_sink(handle: *mut c_void) -> *mut c_void {
         .unwrap_or(ptr::null_mut())
 }
 
+/// Enable an independent pull sink for PAL group-3 BGM and return its handle.
+/// Destroy the returned handle with `sena_audio_sink_destroy`.
+#[cfg(feature = "host-audio")]
+#[no_mangle]
+pub extern "C" fn sena_host_enable_bgm_sink(handle: *mut c_void) -> *mut c_void {
+    host_from_handle(handle)
+        .map(|host| Box::into_raw(Box::new(host.engine.audio_mut().enable_bgm_sink())).cast())
+        .unwrap_or(ptr::null_mut())
+}
+
+/// Monotonic group-3 BGM transport revision (play/stop/pause transitions).
+#[cfg(feature = "host-audio")]
+#[no_mangle]
+pub extern "C" fn sena_host_bgm_revision(handle: *mut c_void) -> u32 {
+    host_from_handle(handle)
+        .map(|host| host.engine.audio().bgm_revision())
+        .unwrap_or(0)
+}
+
+/// Linear master * group-3 BGM gain (`0.0..=1.0`) for split-sink hosts.
+#[cfg(feature = "host-audio")]
+#[no_mangle]
+pub extern "C" fn sena_host_bgm_bus_gain(handle: *mut c_void) -> f32 {
+    host_from_handle(handle)
+        .map(|host| host.engine.audio().bgm_bus_gain())
+        .unwrap_or(1.0)
+}
+
 /// Fill at most 16384 stereo frames at 48000 Hz. The sink may outlive its engine.
 #[cfg(feature = "host-audio")]
 #[no_mangle]

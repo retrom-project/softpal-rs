@@ -78,12 +78,14 @@ mod tests {
             script: empty(),
             file_dat: empty(),
             text_dat: empty(),
+            text_overlay: Default::default(),
             mem_dat: empty(),
             point_dat: empty(),
             graphic_dat: None,
             text_dat_multilingual: false,
             file_dat_layout: FileDatLayout::default(),
             native_product_value: None,
+            native_product_candidates: Vec::new(),
             movie_play_argument_count: 2,
             window_title_argument_count: 2,
         script_check_value: 0,
@@ -93,6 +95,7 @@ mod tests {
             registered_softpal: false,
             point_table: PointTable::parse(&[]).unwrap(),
             graphic_index: None,
+            script_extcall_arities: std::collections::BTreeMap::new(),
         }
     }
 
@@ -164,7 +167,7 @@ mod tests {
         let mut vm = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
         vm.stack.extend([0x0012_3456, 0x8076_5432_u32 as i32]);
         assert!(matches!(
-            vm.dispatch_font_system_stub(19, None),
+            vm.dispatch_font_system_stub(19, None, None, None),
             ExtCallOutcome::Value(1)
         ));
         let (first, second) = vm.font_state.color();

@@ -41,9 +41,14 @@ export function createRenderer(module, canvas, onFailure) {
   const buffer = gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
   for(let i=0;i<3;i++){gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,2,gl.FLOAT,false,24,i*8);}
   const textures = new Map(), descriptor = module._malloc(272), vertices = new Float32Array(36), maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-  const upload = (texture,width,height,rgba) => {
+  const upload = (texture,width,height,rgba,update=false) => {
     if (width>maxTexture||height>maxTexture) throw new Error('SOFTPAL_TEXTURE_TOO_LARGE');
-    gl.bindTexture(gl.TEXTURE_2D,texture);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D,texture);
+    if (update && rgba) {
+      gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,width,height,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
+      return;
+    }
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
     gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,width,height,0,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
   };
@@ -58,8 +63,8 @@ export function createRenderer(module, canvas, onFailure) {
     // Store FBO rows in the same top-down order as uploaded native textures.
     gl.uniform1f(uniforms.targetFlip,framebuffer?1:0);
   };
-  const draw = (pointer,accumulate=false) => {
-    const view=new DataView(module.HEAPU8.buffer,pointer,120),id=view.getBigUint64(0,true),data=new Float32Array(module.HEAPU8.buffer,pointer+8,24);
+  const draw = (sourceBuffer,pointer,accumulate=false) => {
+    const view=new DataView(sourceBuffer,pointer,120),id=view.getBigUint64(0,true),data=new Float32Array(sourceBuffer,pointer+8,24);
     const texture=id===0n?white:textures.get(id);if(!texture)throw new Error('SOFTPAL_DRAW_TEXTURE_MISSING');
     const quad=data.slice(0,8),uv=data.slice(8,16),tint=data.slice(16,20),raster=data.slice(20,24);
     const mode=view.getUint32(108,true),rgb=view.getUint32(116,true)!==0;
@@ -90,10 +95,11 @@ export function createRenderer(module, canvas, onFailure) {
     for(let j=0;j<6;j++){const k=order[j];vertices.set([quad[k*2],quad[k*2+1],uv[k*2],uv[k*2+1],...locals[k]],j*6);}
     gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STREAM_DRAW);gl.drawArrays(gl.TRIANGLES,0,6);
   };
+  let presented=false,lastWidth=0,lastHeight=0,lastDrawCount=-1,lastDraws=new Uint8Array(0),curDraws=new Uint8Array(0);
+  const lastClear=new Float32Array(4);
   return {
     render(handle,width,height) {
-      if (canvas.width!==width) canvas.width=width;if(canvas.height!==height)canvas.height=height;canvas.style.aspectRatio=width+' / '+height;
-      gl.useProgram(program);
+      let sceneDirty=!presented||canvas.width!==width||canvas.height!==height||lastWidth!==width||lastHeight!==height;
       const seen=new Set();
       for(let i=0,n=module._sena_host_scene_texture_count(handle);i<n;i++){
         if(!module._sena_host_scene_texture(handle,i,descriptor))throw new Error('SOFTPAL_TEXTURE_VIEW_INVALID');
@@ -101,8 +107,13 @@ export function createRenderer(module, canvas, onFailure) {
         const w=view.getUint32(16,true),h=view.getUint32(20,true),pointer=view.getUint32(24,true),length=view.getUint32(28,true);
         if(!w||!h||w*h*4!==length||pointer+length>module.HEAPU8.length)throw new Error('SOFTPAL_TEXTURE_VIEW_INVALID');
         let texture=textures.get(id);
-        if(!texture){texture={texture:gl.createTexture(),width:w,height:h};textures.set(id,texture);}
-        if(texture.generation!==generation||texture.width!==w||texture.height!==h){upload(texture.texture,w,h,module.HEAPU8.subarray(pointer,pointer+length));texture.width=w;texture.height=h;texture.generation=generation;}
+        const isNew=!texture;
+        if(isNew){texture={texture:gl.createTexture(),width:0,height:0};textures.set(id,texture);}
+        if(isNew||texture.generation!==generation||texture.width!==w||texture.height!==h){
+          const sameSize=!isNew&&texture.width===w&&texture.height===h;
+          upload(texture.texture,w,h,module.HEAPU8.subarray(pointer,pointer+length),sameSize);
+          texture.width=w;texture.height=h;texture.generation=generation;sceneDirty=true;
+        }
         seen.add(id);
       }
       for(let i=0,n=module._sena_host_scene_crossfade_count(handle);i<n;i++){
@@ -113,26 +124,46 @@ export function createRenderer(module, canvas, onFailure) {
         let texture=textures.get(id);
         if(!texture){texture={texture:gl.createTexture(),framebuffer:gl.createFramebuffer(),premultiplied:true};textures.set(id,texture);}
         if(texture.generation!==generation||texture.width!==w||texture.height!==h){
+          gl.useProgram(program);
           if(texture.width!==w||texture.height!==h){
             upload(texture.texture,w,h,null);gl.bindFramebuffer(gl.FRAMEBUFFER,texture.framebuffer);
             gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,texture.texture,0);
             if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('SOFTPAL_CROSSFADE_FRAMEBUFFER_FAILED');
           }
           target(texture.framebuffer,w,h,x,y);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
-          draw(descriptor+32,true);draw(descriptor+152,true);
-          texture.width=w;texture.height=h;texture.generation=generation;
+          draw(module.HEAPU8.buffer,descriptor+32,true);draw(module.HEAPU8.buffer,descriptor+152,true);
+          texture.width=w;texture.height=h;texture.generation=generation;sceneDirty=true;
         }
         seen.add(id);
       }
-      target(null,width,height);
-      for(const [id,texture] of textures)if(!seen.has(id)){remove(texture);textures.delete(id);}
-      const clear=module._sena_host_scene_clear_color(handle);if(clear){const color=new Float32Array(module.HEAPU8.buffer,clear,4);gl.clearColor(...color);}else gl.clearColor(0,0,0,1);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      for(let i=0,n=module._sena_host_scene_draw_count(handle);i<n;i++){
+      for(const [id,texture] of textures)if(!seen.has(id)){remove(texture);textures.delete(id);sceneDirty=true;}
+      const clear=module._sena_host_scene_clear_color(handle);
+      let cr=0,cg=0,cb=0,ca=1;
+      if(clear){const color=new Float32Array(module.HEAPU8.buffer,clear,4);cr=color[0];cg=color[1];cb=color[2];ca=color[3];}
+      if(cr!==lastClear[0]||cg!==lastClear[1]||cb!==lastClear[2]||ca!==lastClear[3])sceneDirty=true;
+      const drawCount=module._sena_host_scene_draw_count(handle);
+      if(drawCount!==lastDrawCount)sceneDirty=true;
+      const drawBytes=drawCount*120;
+      if(curDraws.byteLength<drawBytes)curDraws=new Uint8Array(Math.max(drawBytes,120*32));
+      for(let i=0;i<drawCount;i++){
         if(!module._sena_host_scene_draw(handle,i,descriptor))throw new Error('SOFTPAL_DRAW_VIEW_INVALID');
-        draw(descriptor);
+        curDraws.set(module.HEAPU8.subarray(descriptor,descriptor+120),i*120);
       }
+      if(!sceneDirty){
+        for(let i=0;i<drawBytes;i++)if(curDraws[i]!==lastDraws[i]){sceneDirty=true;break;}
+      }
+      if(!sceneDirty)return;
+      if(canvas.width!==width)canvas.width=width;if(canvas.height!==height)canvas.height=height;canvas.style.aspectRatio=width+' / '+height;
+      gl.useProgram(program);
+      target(null,width,height);
+      gl.clearColor(cr,cg,cb,ca);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      for(let i=0;i<drawCount;i++)draw(curDraws.buffer,i*120);
       gl.flush();
+      if(lastDraws.byteLength<drawBytes)lastDraws=new Uint8Array(curDraws.byteLength);
+      lastDraws.set(curDraws.subarray(0,drawBytes),0);
+      lastDrawCount=drawCount;lastClear[0]=cr;lastClear[1]=cg;lastClear[2]=cb;lastClear[3]=ca;
+      lastWidth=width;lastHeight=height;presented=true;
     },
     close(){canvas.removeEventListener('webglcontextlost',contextLost);for(const texture of textures.values())remove(texture);textures.clear();gl.deleteTexture(white.texture);gl.deleteBuffer(buffer);gl.deleteProgram(program);for(const shader of shaders)gl.deleteShader(shader);module._free(descriptor);},
   };

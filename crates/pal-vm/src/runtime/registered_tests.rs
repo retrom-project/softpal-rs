@@ -406,6 +406,7 @@ fn registered_sprite_probes_decode_failures_and_keeps_mpeg_stopped_until_play() 
     assert_eq!(
         vm.ext_sp_set(
             5,
+            true,
             &assets,
             Nls::ShiftJis,
             Some(&mut resources),
@@ -432,6 +433,7 @@ fn registered_sprite_probes_decode_failures_and_keeps_mpeg_stopped_until_play() 
     assert_eq!(
         vm.ext_sp_set(
             5,
+            true,
             &assets,
             Nls::ShiftJis,
             Some(&mut resources),

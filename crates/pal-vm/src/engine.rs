@@ -5,7 +5,10 @@ use pal_asset::{Nls, ResourceManager};
 
 use crate::assets::CoreAssets;
 use crate::audio::{AudioConfig, AudioHandle, AudioSystem, PalSoundGroup};
-use crate::config::{ini_graphics_size, parse_system_ini, EngineStartupConfig, TextLang};
+use crate::config::{
+    infer_logical_size_from_resources, ini_explicit_graphics_size, ini_graphics_size,
+    parse_system_ini, EngineStartupConfig, TextLang,
+};
 use crate::debug::{collect_frame_dump, pal_debug_enabled, pal_debug_frame_enabled, print_dump};
 use crate::effect::SceneTransition;
 use crate::event::PalEvent;
@@ -160,6 +163,18 @@ impl Engine {
                             Err(err) => log::debug!("no loose or archived SYSTEM.INI: {err}"),
                         }
                     }
+                    if ini_explicit_graphics_size(startup_config.system_ini.as_ref()).is_none() {
+                        if let Some((w, h)) =
+                            infer_logical_size_from_resources(&mut resource_manager)
+                        {
+                            log::info!(
+                                "inferred logical size {}x{} from base UI graphic (no SYSTEM.INI graphics dimensions)",
+                                w,
+                                h
+                            );
+                            startup_config.inferred_logical_size = Some((w, h));
+                        }
+                    }
                     let core_assets = CoreAssets::load(
                         &mut resource_manager,
                         startup_config.system_dat.as_ref(),
@@ -185,8 +200,12 @@ impl Engine {
                     runtime.set_font_profile(
                         core_assets.registered_softpal,
                         core_assets.text_dat_multilingual,
+                        core_assets.legacy_koikake(),
                     );
                     runtime.set_text_lang(config.lang);
+                    if let Some((w, h)) = startup_config.inferred_logical_size {
+                        runtime.set_fallback_logical_size(w, h);
+                    }
                     if let Some(system_ini) = startup_config.system_ini.clone() {
                         runtime.set_system_ini(system_ini);
                     }
@@ -197,14 +216,17 @@ impl Engine {
                         config.font_file.as_deref(),
                         config.lang,
                         core_assets.text_dat_multilingual,
+                        core_assets.text_overlay.is_active(),
                     );
                     // Initialise the writable Mem.dat shadow used by MemDatDirect writes.
                     runtime.load_mem_dat(&core_assets.mem_dat.bytes);
                     runtime.load_portable_system_data(root);
-                    let (window_width, window_height) = startup_config.window_size(
+                    let (default_width, default_height) = startup_config.logical_size(
                         FrameScene::PAL_DEFAULT_WIDTH,
                         FrameScene::PAL_DEFAULT_HEIGHT,
                     );
+                    let (window_width, window_height) =
+                        startup_config.window_size(default_width, default_height);
                     runtime.observe_window_geometry(
                         0,
                         0,
@@ -234,10 +256,11 @@ impl Engine {
                 FrameScene::PAL_DEFAULT_HEIGHT,
             ),
             |config| {
-                config.window_size(
+                let (default_width, default_height) = config.logical_size(
                     FrameScene::PAL_DEFAULT_WIDTH,
                     FrameScene::PAL_DEFAULT_HEIGHT,
-                )
+                );
+                config.window_size(default_width, default_height)
             },
         );
 
@@ -401,6 +424,11 @@ impl Engine {
         fallback_width: u32,
         fallback_height: u32,
     ) -> (u32, u32) {
+        let (fb_width, fb_height) = self
+            .startup_config
+            .as_ref()
+            .and_then(|config| config.inferred_logical_size)
+            .unwrap_or((fallback_width, fallback_height));
         let Some(system_ini) = self
             .runtime
             .as_ref()
@@ -409,11 +437,11 @@ impl Engine {
             return self
                 .startup_config
                 .as_ref()
-                .map_or((fallback_width.max(1), fallback_height.max(1)), |config| {
+                .map_or((fb_width.max(1), fb_height.max(1)), |config| {
                     config.logical_size(fallback_width, fallback_height)
                 });
         };
-        ini_graphics_size(Some(system_ini), fallback_width, fallback_height)
+        ini_graphics_size(Some(system_ini), fb_width, fb_height)
     }
 
     /// Drain script window operations for the host event thread.
@@ -825,6 +853,25 @@ impl Engine {
             runtime.flush_button_audio_releases(&mut self.audio);
         }
         self.audio.update();
+
+        // Sync ADV text/button/face visibility after the VM step so same-frame
+        // `text_hide`/`text_show`/`text` mutations take effect before scene
+        // composition and any newly captured screen transition.
+        if let Some(runtime) = self.runtime.as_mut().filter(|_| !movie_frame) {
+            if let Some(core_assets) = self.core_assets.as_ref() {
+                let nls = self
+                    .resource_manager
+                    .as_ref()
+                    .map(|manager| manager.nls())
+                    .unwrap_or(Nls::ShiftJis);
+                runtime.sync_text_sprite(
+                    core_assets,
+                    nls,
+                    self.resource_manager.as_mut(),
+                    &mut self.sprites,
+                );
+            }
+        }
 
         if let Some(runtime) = self.runtime.as_mut() {
             runtime.cancel_scene_effect_on_click(self.input.raw_key_push() & 0x800000 != 0);

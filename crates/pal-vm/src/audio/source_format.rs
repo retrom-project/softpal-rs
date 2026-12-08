@@ -1,6 +1,7 @@
 //! Source PCM metadata retained independently of the mixer's stereo frames.
 use super::{StaticSoundData, is_asf_container};
 use std::io::Cursor;
+use std::sync::Arc;
 use symphonia::core::io::MediaSourceStream;
 use wmv_decoder::AsfWmaDecoder;
 
@@ -60,7 +61,20 @@ pub(super) fn describe_decoded_source(
     if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
         return wave_format(bytes);
     }
-    let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let payload = super::unwrap_ogg_bytes(bytes).map_or(bytes, |(ogg, _)| ogg);
+    describe_decoded_source_arc(Arc::from(payload), sample_rate, frame_count)
+}
+
+pub(super) fn describe_decoded_source_arc(
+    encoded: Arc<[u8]>, sample_rate: u32, frame_count: usize,
+) -> anyhow::Result<PcmSourceFormat> {
+    let encoded = if let Some((ogg, _)) = super::unwrap_ogg_bytes(&encoded) {
+        if ogg.len() == encoded.len() { encoded } else { Arc::from(ogg) }
+    } else {
+        encoded
+    };
+    let is_ogg = encoded.starts_with(b"OggS");
+    let stream = MediaSourceStream::new(Box::new(Cursor::new(encoded)), Default::default());
     let probed = symphonia::default::get_probe().format(
         &Default::default(),
         stream,
@@ -76,7 +90,7 @@ pub(super) fn describe_decoded_source(
         .channels
         .ok_or_else(|| anyhow::anyhow!("audio channel metadata unavailable"))?
         .count();
-    let kind = if bytes.starts_with(b"OggS") {
+    let kind = if is_ogg {
         PcmSourceKind::Ogg
     } else {
         PcmSourceKind::Other

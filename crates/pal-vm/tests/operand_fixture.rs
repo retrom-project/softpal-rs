@@ -87,6 +87,7 @@ fn assets_with_script(entry_pc: u32, script_body: Vec<u8>) -> CoreAssets {
         script: asset("Script.src", script),
         file_dat: asset("File.dat", Vec::new()),
         text_dat: asset("Text.dat", Vec::new()),
+        text_overlay: Default::default(),
         mem_dat: asset("Mem.dat", Vec::new()),
         point_dat: asset("Point.dat", Vec::new()),
         graphic_dat: None,
@@ -96,12 +97,14 @@ fn assets_with_script(entry_pc: u32, script_body: Vec<u8>) -> CoreAssets {
             native_build: Default::default(),
             registered_softpal: false,
         native_product_value: None,
+        native_product_candidates: Vec::new(),
             movie_play_argument_count: 2,
             window_title_argument_count: 2,
         script_check_value: 0,
         script_entry_pc: entry_pc,
         point_table: PointTable::parse(&[]).expect("empty Point.dat should parse"),
         graphic_index: None,
+        script_extcall_arities: std::collections::BTreeMap::new(),
     }
 }
 

@@ -110,6 +110,20 @@ impl PalFontSystem {
             .map_err(|_| "text cannot be encoded for the native font parser")?;
         let mut context = self.clone();
         let (width, height) = context.native_measure_encoded(&encoded, self.font_nls)?;
+        let (pad_x, pad_y) = self.raster_padding();
+        let base_pad_x = if self.profile == PalFontProfile::Totsulover {
+            3
+        } else {
+            2
+        };
+        let extra_x = pad_x.saturating_sub(base_pad_x) as i32;
+        let extra_y = pad_y.saturating_sub(2) as i32;
+        let width = width
+            .checked_add(extra_x)
+            .ok_or("text surface size overflow")?;
+        let height = height
+            .checked_add(extra_y)
+            .ok_or("text surface size overflow")?;
         let width_u32 = u32::try_from(width).map_err(|_| "native text width wrapped negative")?;
         let height_u32 =
             u32::try_from(height).map_err(|_| "native text height wrapped negative")?;

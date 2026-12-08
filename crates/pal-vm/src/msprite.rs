@@ -638,30 +638,7 @@ pub const MSPRITE_STATE_FINISHED: u32 = 0x0000_0004;
 pub const MSPRITE_STATE_LOOP: u32 = 0x8000_0000;
 
 fn yuv420_to_rgba(frame: &YuvFrame) -> Vec<u8> {
-    let width = frame.width as usize;
-    let height = frame.height as usize;
-    let chroma_width = (width / 2).max(1);
-    let mut rgba = vec![0u8; width * height * 4];
-    for y in 0..height {
-        for x in 0..width {
-            let yy = frame.y[y * width + x] as i32;
-            let uv_idx = (y / 2) * chroma_width + (x / 2);
-            let cb = frame.cb.get(uv_idx).copied().unwrap_or(128) as i32;
-            let cr = frame.cr.get(uv_idx).copied().unwrap_or(128) as i32;
-            let c = yy - 16;
-            let d = cb - 128;
-            let e = cr - 128;
-            let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
-            let out = (y * width + x) * 4;
-            rgba[out] = r;
-            rgba[out + 1] = g;
-            rgba[out + 2] = b;
-            rgba[out + 3] = 255;
-        }
-    }
-    rgba
+    wmv_decoder::yuv420p_to_rgba(frame)
 }
 
 #[cfg(test)]

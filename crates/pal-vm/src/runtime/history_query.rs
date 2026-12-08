@@ -203,12 +203,14 @@ mod tests {
             script: asset("Script.src", Vec::new()),
             file_dat: asset("File.dat", Vec::new()),
             text_dat: asset("Text.dat", Vec::new()),
+            text_overlay: Default::default(),
             mem_dat: asset("Mem.dat", Vec::new()),
             point_dat: asset("Point.dat", Vec::new()),
             graphic_dat: None,
             text_dat_multilingual: false,
             file_dat_layout: FileDatLayout::default(),
             native_product_value: None,
+            native_product_candidates: Vec::new(),
             movie_play_argument_count: 2,
             window_title_argument_count: 2,
         script_check_value: 0,
@@ -218,6 +220,7 @@ mod tests {
             registered_softpal: false,
             point_table: PointTable::parse(&[]).unwrap(),
             graphic_index: None,
+            script_extcall_arities: std::collections::BTreeMap::new(),
         }
     }
 

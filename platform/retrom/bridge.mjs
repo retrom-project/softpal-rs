@@ -8,7 +8,18 @@ export async function create(options) {
   const {canvas, files, readFile, restore, identity} = options;
   const {default: factory} = await import(options.engineURL);
   let stopped = false, paused = false, frames = 0, progress = restore ? 1 : 0, revision = 0, acknowledged = 0;
-  let savedImage, handle = 0, sink = 0, timer = 0, pending = Promise.resolve(), lastFrame = performance.now();
+  let savedImage, handle = 0, sink = 0, timer = 0, rafId = 0, renderDue = true, pending = Promise.resolve(), lastFrame = performance.now();
+  const scheduleRender = () => {
+    if (stopped || paused || rafId || typeof requestAnimationFrame !== 'function') return;
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      renderDue = true;
+    });
+  };
+  const cancelRender = () => {
+    if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+    rafId = 0;
+  };
   const module = await factory({noInitialRun: true,
     locateFile: path => path.endsWith('.wasm') ? options.wasmURL : path,
     print: value => console.info('[softpal]', value), printErr: value => console.warn('[softpal]', value),
@@ -45,10 +56,104 @@ export async function create(options) {
   module._sena_host_set_scene_gpu_crossfades(handle,1);
   const renderer=createRenderer(module,canvas,options.onFailure);
   sink = module._sena_host_audio_sink(handle);
+  const bgmSink = typeof module._sena_host_enable_bgm_sink === 'function' ? module._sena_host_enable_bgm_sink(handle) : 0;
   const audio = new AudioContext({sampleRate: 48000});
   const gain = audio.createGain(); gain.connect(audio.destination);
-  const audioPtr = module._malloc(48000 * 2 * 2), activeSources = new Set();
-  let audioDeadline = 0;
+  const sfxBus = audio.createGain(); sfxBus.connect(gain);
+  const bgmBus = audio.createGain(); bgmBus.connect(gain);
+  let bgmTrack = audio.createGain(); bgmTrack.connect(bgmBus);
+  const AUDIO_RATE = 48000, AUDIO_CHUNK_MAX = 4096, AUDIO_MIN_FILL = 256;
+  const SFX_BASE_LEAD = 0.14, SFX_BURST_LEAD = 0.30, SFX_MAX_LEAD = 0.60, SFX_RECOVERY_LEAD = 0.03;
+  const BGM_BASE_LEAD = 1.25, BGM_MAX_LEAD = 2.00, BGM_RECOVERY_LEAD = 0.03, BGM_FADE_S = 0.025;
+  const AUDIO_BURST_HOLD_MS = 2500;
+  const audioPtr = module._malloc(AUDIO_CHUNK_MAX * 2 * 2);
+  const sfxSources = new Set(), bgmSources = new Set(), retiringSources = new Set();
+  let sfxDeadline = 0, bgmDeadline = 0, audioBurstUntil = 0, lastBgmBusGain = -1;
+  let lastBgmRev = bgmSink && typeof module._sena_host_bgm_revision === 'function' ? (module._sena_host_bgm_revision(handle) >>> 0) : 0;
+  const flushBgmTrack = () => {
+    if (!bgmSink) return;
+    const now = audio.currentTime, oldTrack = bgmTrack, oldSources = [...bgmSources];
+    bgmSources.clear();
+    bgmTrack = audio.createGain(); bgmTrack.connect(bgmBus);
+    if (audio.state === 'running' && oldSources.length > 0) {
+      const fadeEnd = now + BGM_FADE_S;
+      oldTrack.gain.setValueAtTime(oldTrack.gain.value, now);
+      oldTrack.gain.linearRampToValueAtTime(0, fadeEnd);
+      for (const source of oldSources) {
+        retiringSources.add(source);
+        source.onended = () => {retiringSources.delete(source); source.disconnect();};
+        try {source.stop(fadeEnd + 0.005);} catch {}
+      }
+      setTimeout(() => {try {oldTrack.disconnect();} catch {}}, Math.ceil((BGM_FADE_S + 0.05) * 1000));
+      bgmDeadline = fadeEnd;
+    } else {
+      for (const source of oldSources) {try {source.stop();} catch {} source.disconnect();}
+      try {oldTrack.disconnect();} catch {}
+      bgmDeadline = 0;
+    }
+  };
+  const syncBgmBus = () => {
+    if (!bgmSink) return;
+    if (typeof module._sena_host_bgm_bus_gain === 'function') {
+      const target = Math.min(1, Math.max(0, module._sena_host_bgm_bus_gain(handle)));
+      if (Math.abs(target - lastBgmBusGain) > 1e-4) {
+        if (lastBgmBusGain < 0 || audio.state !== 'running') bgmBus.gain.value = target;
+        else bgmBus.gain.setTargetAtTime(target, audio.currentTime, 0.02);
+        lastBgmBusGain = target;
+      }
+    }
+    if (typeof module._sena_host_bgm_revision === 'function') {
+      const rev = module._sena_host_bgm_revision(handle) >>> 0;
+      if (rev !== lastBgmRev) {lastBgmRev = rev; flushBgmTrack();}
+    }
+  };
+  const pumpBus = (busSink, targetNode, sources, deadline, targetLead, maxLead, recoveryLead, maxChunks, fallbackDtMs) => {
+    if (!busSink) return 0;
+    if (audio.state !== 'running') {
+      if (fallbackDtMs > 0) {
+        let remaining = Math.min(16384, Math.round(fallbackDtMs * (AUDIO_RATE / 1000)));
+        while (remaining > 0) {
+          const chunk = Math.min(AUDIO_CHUNK_MAX, remaining);
+          module._sena_audio_render_i16(busSink, audioPtr, chunk);
+          remaining -= chunk;
+        }
+      }
+      return 0;
+    }
+    const now = audio.currentTime;
+    if (deadline <= now || deadline > now + maxLead) deadline = now + recoveryLead;
+    let needed = Math.round((now + targetLead - deadline) * AUDIO_RATE);
+    if (needed < AUDIO_MIN_FILL) return deadline;
+    let chunks = 0;
+    while (needed > 0 && chunks < maxChunks) {
+      const chunk = Math.min(AUDIO_CHUNK_MAX, needed);
+      module._sena_audio_render_i16(busSink, audioPtr, chunk);
+      const pcm = new Int16Array(module.HEAPU8.buffer, audioPtr, chunk * 2);
+      const buffer = audio.createBuffer(2, chunk, AUDIO_RATE);
+      const left = buffer.getChannelData(0), right = buffer.getChannelData(1);
+      for (let i = 0; i < chunk; i++) {
+        left[i] = pcm[i * 2] / 32768;
+        right[i] = pcm[i * 2 + 1] / 32768;
+      }
+      const source = audio.createBufferSource(); source.buffer = buffer; source.connect(targetNode);
+      sources.add(source); source.onended = () => {sources.delete(source); source.disconnect();};
+      source.start(deadline);
+      deadline += chunk / AUDIO_RATE;
+      needed -= chunk;
+      chunks++;
+    }
+    return deadline;
+  };
+  const pumpAudio = fallbackDtMs => {
+    if (stopped || paused) return;
+    syncBgmBus();
+    const sfxLead = performance.now() < audioBurstUntil ? SFX_BURST_LEAD : SFX_BASE_LEAD;
+    sfxDeadline = pumpBus(sink, sfxBus, sfxSources, sfxDeadline, sfxLead, SFX_MAX_LEAD, SFX_RECOVERY_LEAD, 8, fallbackDtMs);
+    if (bgmSink) {
+      const bgmChunks = audio.state === 'running' && bgmDeadline > audio.currentTime + 0.35 ? 4 : 8;
+      bgmDeadline = pumpBus(bgmSink, bgmTrack, bgmSources, bgmDeadline, BGM_BASE_LEAD, BGM_MAX_LEAD, BGM_RECOVERY_LEAD, bgmChunks, fallbackDtMs);
+    }
+  };
   const enqueue = (action, fatal = true) => {const task = pending.then(action); pending = task.catch(error => {if (!stopped && fatal) options.onFailure?.(error);}); return task;};
   const listeners = [];
   const listen = (type, listener) => {canvas.addEventListener(type, listener); listeners.push([type, listener]);};
@@ -81,24 +186,25 @@ export async function create(options) {
     if (stopped || paused) return;
     const start = performance.now(), dt = Math.max(1, Math.min(100, Math.round(start - lastFrame))); lastFrame = start;
     try {
-      const status = await enqueue(() => module.ccall('sena_host_step', 'number', ['number','number'], [handle,dt], {async:true}));
-      if (stopped) return;
-      const width = module._sena_host_frame_width(handle), height = module._sena_host_frame_height(handle);
-      renderer.render(handle,width,height);
-      const sampleFrames = Math.min(48000, dt * 48);
-      module._sena_audio_render_i16(sink, audioPtr, sampleFrames);
-      if (audio.state === 'running') {
-        const pcm = new Int16Array(module.HEAPU8.buffer, audioPtr, sampleFrames * 2);
-        const buffer = audio.createBuffer(2, sampleFrames, 48000);
-        for (let channel = 0; channel < 2; channel++) {
-          const output = buffer.getChannelData(channel);
-          for (let i = 0; i < sampleFrames; i++) output[i] = pcm[i * 2 + channel] / 32768;
+      const status = await enqueue(async () => {
+        if (stopped || paused) return 0;
+        if (audio.state === 'running') pumpAudio(0);
+        const stepStart = performance.now();
+        const result = await module.ccall('sena_host_step', 'number', ['number','number'], [handle,dt], {async:true});
+        if (performance.now() - stepStart > 45) audioBurstUntil = performance.now() + AUDIO_BURST_HOLD_MS;
+        if (stopped) return result;
+        pumpAudio(dt);
+        const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+        if (frames === 0 || (visible && (renderDue || typeof requestAnimationFrame !== 'function'))) {
+          const width = module._sena_host_frame_width(handle), height = module._sena_host_frame_height(handle);
+          renderer.render(handle, width, height);
+          renderDue = false;
+          scheduleRender();
+          if (audio.state === 'running') pumpAudio(0);
         }
-        if (audioDeadline < audio.currentTime || audioDeadline > audio.currentTime + 0.5) audioDeadline = audio.currentTime + 0.03;
-        const source = audio.createBufferSource(); source.buffer = buffer; source.connect(gain);
-        activeSources.add(source); source.onended = () => {activeSources.delete(source); source.disconnect();};
-        source.start(audioDeadline); audioDeadline += sampleFrames / 48000;
-      }
+        return result;
+      });
+      if (stopped) return;
       frames++;
       if (status) {if (status === 1) options.onExit?.(); else throw new Error('SOFTPAL_ENGINE_FAULTED'); return;}
       timer = setTimeout(step, Math.max(0, 1000 / 60 - (performance.now() - start)));
@@ -114,14 +220,19 @@ export async function create(options) {
       return {snapshot: collectFiles(module.FS, '/game/save', identity, 'softpal-save-files'), revision: String(revision),
         ...(savedImage ? {screenshot: await savedImage} : {screenshotUnchanged: true})};
     }, false),
-    pause: async () => {paused = true; clearTimeout(timer); await release(); await audio.suspend();},
-    resume: async () => {if (stopped) return; paused = false; lastFrame = performance.now(); void audio.resume(); void step();},
+    pause: async () => {paused = true; clearTimeout(timer); cancelRender(); await release(); await audio.suspend();},
+    resume: async () => {if (stopped) return; paused = false; renderDue = true; lastFrame = performance.now(); void audio.resume(); void step();},
     volume: value => {gain.gain.value = Math.min(1, Math.max(0, value));},
     close: async () => {
-      if (stopped) return; paused = true; clearTimeout(timer); await release(); stopped = true; await pending;
+      if (stopped) return; paused = true; clearTimeout(timer); cancelRender(); await release(); stopped = true; await pending;
       for (const [type, listener] of listeners) canvas.removeEventListener(type, listener);
-      for (const source of activeSources) {source.stop(); source.disconnect();}
-      renderer.close(); module._sena_audio_sink_destroy(sink); module._sena_host_destroy(handle); module._free(audioPtr); await audio.close();
+      for (const set of [sfxSources, bgmSources, retiringSources]) {
+        for (const source of set) {try {source.stop();} catch {} source.disconnect();}
+        set.clear();
+      }
+      renderer.close();
+      if (bgmSink) module._sena_audio_sink_destroy(bgmSink);
+      module._sena_audio_sink_destroy(sink); module._sena_host_destroy(handle); module._free(audioPtr); await audio.close();
     },
   };
 }

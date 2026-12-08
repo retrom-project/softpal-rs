@@ -17,6 +17,7 @@ use wmv_decoder::AsfWmaDecoder;
 
 mod movie;
 mod decode;
+mod inline_stream;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod stream;
 mod native_sound;
@@ -40,7 +41,14 @@ pub struct AudioSystem {
     enabled: bool,
     #[cfg(feature = "host-audio")]
     sink: host_backend::AudioSink,
+    #[cfg(feature = "host-audio")]
+    bgm_sink: host_backend::AudioSink,
     manager: Option<AudioManager<DefaultBackend>>,
+    #[cfg(feature = "host-audio")]
+    bgm_manager: Option<AudioManager<DefaultBackend>>,
+    #[cfg(feature = "host-audio")]
+    split_bgm: bool,
+    bgm_revision: u32,
     groups: BTreeMap<PalSoundGroup, Vec<AudioSlot>>,
     primary_volume: PalVolume,
     pal_time_ms: u32,
@@ -52,6 +60,8 @@ impl AudioSystem {
     pub fn new(config: AudioConfig) -> anyhow::Result<Self> {
         #[cfg(feature = "host-audio")]
         let sink = host_backend::AudioSink::default();
+        #[cfg(feature = "host-audio")]
+        let bgm_sink = host_backend::AudioSink::default();
         #[allow(unused_mut)]
         let mut settings = AudioManagerSettings::<DefaultBackend>::default();
         #[cfg(feature = "host-audio")]
@@ -89,7 +99,14 @@ impl AudioSystem {
             enabled: manager.is_some(),
             #[cfg(feature = "host-audio")]
             sink,
+            #[cfg(feature = "host-audio")]
+            bgm_sink,
             manager,
+            #[cfg(feature = "host-audio")]
+            bgm_manager: None,
+            #[cfg(feature = "host-audio")]
+            split_bgm: false,
+            bgm_revision: 0,
             groups,
             primary_volume: PalVolume::MAX,
             pal_time_ms: 0,
@@ -101,6 +118,80 @@ impl AudioSystem {
     #[cfg(feature = "host-audio")]
     pub fn host_sink(&self) -> host_backend::AudioSink {
         self.sink.clone()
+    }
+
+    /// Route PAL group-3 BGM onto an independent host pull sink so single-threaded
+    /// browser hosts can buffer BGM deeper than interactive SFX/voices without
+    /// adding click or voice latency.
+    #[cfg(feature = "host-audio")]
+    pub fn enable_bgm_sink(&mut self) -> host_backend::AudioSink {
+        if !self.split_bgm {
+            self.split_bgm = true;
+            if self.enabled && self.bgm_manager.is_none() {
+                let mut settings = AudioManagerSettings::<DefaultBackend>::default();
+                settings.backend_settings = self.bgm_sink.clone();
+                match AudioManager::<DefaultBackend>::new(settings) {
+                    Ok(manager) => self.bgm_manager = Some(manager),
+                    Err(error) => {
+                        log::warn!("split BGM audio backend initialization failed: {error:?}");
+                        self.split_bgm = false;
+                    }
+                }
+            }
+        }
+        self.bgm_sink.clone()
+    }
+
+    /// Monotonic counter incremented when group-3 BGM starts, stops, or toggles
+    /// pause so split-sink hosts can flush queued future BGM buffers promptly.
+    pub fn bgm_revision(&self) -> u32 {
+        self.bgm_revision
+    }
+
+    /// Combined master and group-3 BGM linear gain (`0.0..=1.0`) applied on the
+    /// host BGM bus when split BGM rendering is active so sliders, mute, and
+    /// voice auto-ducking respond immediately regardless of BGM buffer depth.
+    pub fn bgm_bus_gain(&self) -> f32 {
+        let group = self.group_volume(PalSoundGroup::GROUP3).clamped();
+        let primary = self.primary_volume.clamped();
+        let combined = PalVolume::from_raw(
+            ((i64::from(group.raw()) * i64::from(primary.raw())) / 10_000) as i32,
+        );
+        if combined.raw() <= 0 {
+            return 0.0;
+        }
+        native_volume_decibels(combined)
+            .map(|db| kira::Decibels(db).as_amplitude())
+            .unwrap_or(0.0)
+    }
+
+    fn is_split_bgm_group(&self, group: PalSoundGroup) -> bool {
+        #[cfg(feature = "host-audio")]
+        {
+            self.split_bgm && group == PalSoundGroup::GROUP3 && self.bgm_manager.is_some()
+        }
+        #[cfg(not(feature = "host-audio"))]
+        {
+            let _ = group;
+            false
+        }
+    }
+
+    fn manager_for_group_mut(
+        &mut self,
+        group: PalSoundGroup,
+    ) -> anyhow::Result<&mut AudioManager<DefaultBackend>> {
+        #[cfg(feature = "host-audio")]
+        if self.split_bgm && group == PalSoundGroup::GROUP3 {
+            if let Some(manager) = self.bgm_manager.as_mut() {
+                return Ok(manager);
+            }
+        }
+        #[cfg(not(feature = "host-audio"))]
+        let _ = group;
+        self.manager
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("audio backend is disabled"))
     }
 
     pub fn set_pal_time(&mut self, milliseconds: u32) {
@@ -152,6 +243,24 @@ impl AudioSystem {
             }
         }
         Ok(handle)
+    }
+
+    /// Keep an Ogg Vorbis track encoded and decode packets incrementally during
+    /// audio rendering, avoiding whole-track synchronous decode stalls on
+    /// single-threaded hosts.
+    pub fn load_inline_streaming_ogg(
+        &mut self,
+        name: impl Into<String>,
+        bytes: &[u8],
+        group: PalSoundGroup,
+    ) -> anyhow::Result<Option<AudioHandle>> {
+        let Some(stream) = inline_stream::InlineOggAsset::new(bytes)? else {
+            return Ok(None);
+        };
+        let format = stream.source_format;
+        let handle = self.load_sound_data(name, LoadedSound::InlineStream(stream), group)?;
+        self.set_source_format(handle, format)?;
+        Ok(Some(handle))
     }
 
     /// Keep PAL's group-3 Ogg stream encoded until the decoder worker needs PCM.
@@ -363,13 +472,14 @@ impl AudioSystem {
         if !self.enabled {
             return Ok(());
         }
-        let (data, start, end, region, pan, rate) = {
+        let (data, source_group, start, end, region, pan, rate) = {
             let slot = self.slot(handle)?;
             let data = slot.data.clone().ok_or_else(||
                 anyhow::anyhow!("audio handle {:?} has no loaded sound data", handle))?;
+            let source_group = slot.source_group;
             let mut start = None;
             let mut end = None;
-            if slot.source_group == PalSoundGroup::GROUP3 {
+            if source_group == PalSoundGroup::GROUP3 {
                 if let Some(format) = slot.source_format {
                     let index = format.frame_at_byte(slot.initial_start_bytes)?;
                     anyhow::ensure!(index <= data.num_frames(), "native initial byte offset exceeds decoded audio");
@@ -385,7 +495,7 @@ impl AudioSystem {
             let rate = if slot.frequency > 0 {
                 f64::from(slot.frequency) / f64::from(data.sample_rate())
             } else { 1.0 };
-            (data, start, end, loop_region_for(loop_mode != 0,
+            (data, source_group, start, end, loop_region_for(loop_mode != 0,
                 slot.loop_start_samples, slot.loop_end_samples), pal_pan_settings(slot.pan).0, rate)
         };
         // A native DirectSound buffer is restarted, not duplicated, by Play.
@@ -393,17 +503,22 @@ impl AudioSystem {
         if let Some(mut previous) = self.slot_mut(handle)?.handle.take() {
             previous.stop(immediate_audio_tween());
         }
-        let effective = self.effective_volume(handle)?;
+        let use_bgm_bus = self.is_split_bgm_group(source_group);
+        let effective = if use_bgm_bus {
+            self.slot(handle)?.volume
+        } else {
+            self.effective_volume(handle)?
+        };
         let decibels = native_volume_decibels(effective).unwrap_or(-100.0)
             + pal_pan_settings(self.slot(handle)?.pan).1;
         log::debug!(
             "[trace-audio] play handle={handle:?} loop_mode={loop_mode} effective_raw={} db={decibels:.2}",
             effective.raw()
         );
-        let manager = self
-            .manager
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("audio backend is disabled"))?;
+        // When BGM is rendered into a deeper split sink, let NativeSound advance
+        // fades sample-accurately via `dt` instead of stalling on the frame clock.
+        let clock_ms = (!use_bgm_bus).then(|| self.fade_clock_ms.clone());
+        let manager = self.manager_for_group_mut(source_group)?;
         // Set the destination gain before scheduling audio to avoid a first
         // buffer at full volume; NativeSound owns the amplitude envelope.
         let static_handle = match data {
@@ -413,8 +528,16 @@ impl AudioSystem {
                 if let Some(region) = region { data = data.loop_region(region); }
                 data = data.panning(pan).playback_rate(rate);
                 let mut playback = prepare_playback(data, decibels, fade_ms);
-                playback.clock_ms = Some(self.fade_clock_ms.clone());
+                playback.clock_ms = clock_ms;
                 manager.play(playback)?
+            }
+            LoadedSound::InlineStream(asset) => {
+                let mut data = asset.sound_data().volume(decibels).panning(pan).playback_rate(rate);
+                if let Some(start) = start { data = data.start_position(start); }
+                if let Some((_, limit)) = end { data = data.slice_end(limit); }
+                if let Some(region) = region { data = data.loop_region(region); }
+                manager.play(NativeSoundData { data, fade_ms: fade_ms as u32,
+                    clock_ms })?
             }
             #[cfg(not(target_arch = "wasm32"))]
             LoadedSound::Stream(asset) => {
@@ -423,7 +546,7 @@ impl AudioSystem {
                 if let Some(end) = end { data.slice = Some(end); }
                 if let Some(region) = region { data = data.loop_region(region); }
                 manager.play(NativeSoundData { data, fade_ms: fade_ms as u32,
-                    clock_ms: Some(self.fade_clock_ms.clone()) })?
+                    clock_ms })?
             }
         };
         let now = self.pal_time_ms;
@@ -433,19 +556,28 @@ impl AudioSystem {
         slot.handle = Some(static_handle);
         slot.loop_mode = loop_mode;
         slot.worker_command = 5;
+        if source_group == PalSoundGroup::GROUP3 {
+            self.bgm_revision = self.bgm_revision.wrapping_add(1);
+        }
         Ok(())
     }
 
     pub fn stop(&mut self, handle: AudioHandle) -> anyhow::Result<()> {
-        let slot = self.slot_mut(handle)?;
-        let started = slot.handle.is_some();
-        if let Some(sound) = slot.handle.as_mut() {
-            sound.stop(immediate_audio_tween());
-        }
-        slot.handle = None;
-        if started { slot.worker_command = 5; }
-        if started && slot.source_group == PalSoundGroup::GROUP3 {
-            slot.data = None; slot.reserved_word = 0;
+        let is_bgm = {
+            let slot = self.slot_mut(handle)?;
+            let started = slot.handle.is_some();
+            if let Some(sound) = slot.handle.as_mut() {
+                sound.stop(immediate_audio_tween());
+            }
+            slot.handle = None;
+            if started { slot.worker_command = 5; }
+            if started && slot.source_group == PalSoundGroup::GROUP3 {
+                slot.data = None; slot.reserved_word = 0;
+            }
+            started && slot.source_group == PalSoundGroup::GROUP3
+        };
+        if is_bgm {
+            self.bgm_revision = self.bgm_revision.wrapping_add(1);
         }
         Ok(())
     }
@@ -456,15 +588,23 @@ impl AudioSystem {
 
     pub fn stop_fade(&mut self, handle: AudioHandle, duration_ms: u32) -> anyhow::Result<()> {
         let now = self.pal_time_ms;
-        let slot = self.slot_mut(handle)?;
-        if let Some(sound) = slot.handle.as_mut() {
-            if sound.fade_state() == 2 && duration_ms != 0 { return Ok(()); }
-            slot.fade_start_ms = now;
-            slot.fade_duration_ms = duration_ms as i32;
-            sound.stop(Tween {
-                duration: std::time::Duration::from_millis(u64::from(duration_ms)),
-                ..Tween::default()
-            });
+        let immediate_bgm = {
+            let slot = self.slot_mut(handle)?;
+            let mut immediate_bgm = false;
+            if let Some(sound) = slot.handle.as_mut() {
+                if sound.fade_state() == 2 && duration_ms != 0 { return Ok(()); }
+                slot.fade_start_ms = now;
+                slot.fade_duration_ms = duration_ms as i32;
+                sound.stop(Tween {
+                    duration: std::time::Duration::from_millis(u64::from(duration_ms)),
+                    ..Tween::default()
+                });
+                immediate_bgm = duration_ms == 0 && slot.source_group == PalSoundGroup::GROUP3;
+            }
+            immediate_bgm
+        };
+        if immediate_bgm {
+            self.bgm_revision = self.bgm_revision.wrapping_add(1);
         }
         Ok(())
     }
@@ -475,19 +615,25 @@ impl AudioSystem {
 
     pub fn pause_native(&mut self, handle: AudioHandle, pause: i32, duration_ms: i32) -> anyhow::Result<i32> {
         let now = self.pal_time_ms;
-        let slot = self.slot_mut(handle)?;
-        let Some(sound) = slot.handle.as_mut() else { return Ok(0); };
-        if slot.data.is_none() || sound.state() == PlaybackState::Stopped || slot.pause_word == pause { return Ok(0); }
-        slot.pause_word = pause;
-        if duration_ms != 0 {
-            slot.fade_start_ms = now;
-            slot.fade_duration_ms = duration_ms;
-        }
-        let tween = Tween {
-            duration: std::time::Duration::from_millis(u64::from(duration_ms as u32)),
-            ..Tween::default()
+        let is_bgm = {
+            let slot = self.slot_mut(handle)?;
+            let Some(sound) = slot.handle.as_mut() else { return Ok(0); };
+            if slot.data.is_none() || sound.state() == PlaybackState::Stopped || slot.pause_word == pause { return Ok(0); }
+            slot.pause_word = pause;
+            if duration_ms != 0 {
+                slot.fade_start_ms = now;
+                slot.fade_duration_ms = duration_ms;
+            }
+            let tween = Tween {
+                duration: std::time::Duration::from_millis(u64::from(duration_ms as u32)),
+                ..Tween::default()
+            };
+            if pause != 0 { sound.pause(tween); } else { sound.resume(tween); }
+            slot.source_group == PalSoundGroup::GROUP3
         };
-        if pause != 0 { sound.pause(tween); } else { sound.resume(tween); }
+        if is_bgm {
+            self.bgm_revision = self.bgm_revision.wrapping_add(1);
+        }
         Ok(1)
     }
 
@@ -878,7 +1024,12 @@ impl AudioSystem {
     }
 
     fn apply_slot_volume(&mut self, handle: AudioHandle) -> anyhow::Result<()> {
-        let effective = self.effective_volume(handle)?;
+        let source_group = self.slot(handle)?.source_group;
+        let effective = if self.is_split_bgm_group(source_group) {
+            self.slot(handle)?.volume
+        } else {
+            self.effective_volume(handle)?
+        };
         // Invalid DirectSound gain leaves the existing buffer level intact.
         // The native retry timeout is not reproduced by the portable mixer.
         let Some(decibels) = native_volume_decibels(effective) else { return Ok(()); };
@@ -966,10 +1117,17 @@ fn decode_asset_sound(bytes: &[u8], _group: PalSoundGroup)
     -> anyhow::Result<(LoadedSound, PcmSourceFormat)>
 {
     #[cfg(target_os = "vita")]
-    if _group == PalSoundGroup::GROUP3 && bytes.starts_with(b"OggS") {
+    if _group == PalSoundGroup::GROUP3 && unwrap_ogg_bytes(bytes).is_some() {
         let stream = stream::StreamAsset::new(bytes)?;
         let format = stream.source_format;
         return Ok((LoadedSound::Stream(stream), format));
+    }
+    #[cfg(target_arch = "wasm32")]
+    if _group == PalSoundGroup::GROUP3 && unwrap_ogg_bytes(bytes).is_some() {
+        if let Some(stream) = inline_stream::InlineOggAsset::new(bytes)? {
+            let format = stream.source_format;
+            return Ok((LoadedSound::InlineStream(stream), format));
+        }
     }
     let data = decode_static_sound(bytes)?;
     let format = source_format::describe_source(bytes, &data)?;
@@ -979,19 +1137,35 @@ fn decode_asset_sound(bytes: &[u8], _group: PalSoundGroup)
 #[derive(Clone)]
 enum LoadedSound {
     Static(StaticSoundData),
+    InlineStream(inline_stream::InlineOggAsset),
     #[cfg(not(target_arch = "wasm32"))]
     Stream(stream::StreamAsset),
 }
 impl LoadedSound {
     fn sample_rate(&self) -> u32 {
-        match self { Self::Static(data) => data.sample_rate, #[cfg(not(target_arch = "wasm32"))] Self::Stream(data) => data.sample_rate }
+        match self {
+            Self::Static(data) => data.sample_rate,
+            Self::InlineStream(data) => data.sample_rate,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Stream(data) => data.sample_rate,
+        }
     }
     fn num_frames(&self) -> usize {
-        match self { Self::Static(data) => data.frames.len(), #[cfg(not(target_arch = "wasm32"))] Self::Stream(data) => data.frame_count }
+        match self {
+            Self::Static(data) => data.frames.len(),
+            Self::InlineStream(data) => data.frame_count,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Stream(data) => data.frame_count,
+        }
     }
     #[cfg(test)]
     fn static_data(&self) -> &StaticSoundData {
-        match self { Self::Static(data) => data, #[cfg(not(target_arch = "wasm32"))] Self::Stream(_) => panic!("expected static PCM") }
+        match self {
+            Self::Static(data) => data,
+            Self::InlineStream(_) => panic!("expected static PCM"),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Stream(_) => panic!("expected static PCM"),
+        }
     }
 }
 
@@ -1275,13 +1449,29 @@ fn frames_at_rate(sound: &StaticSoundData, sample_rate: u32) -> Vec<Frame> {
     out
 }
 
+/// Unwrap an optional 12-byte SoftPAL `BGM ` loop header (`"BGM "` + LE u32
+/// `loop_start_bytes` + LE u32 `loop_end_bytes`) directly preceding an Ogg
+/// bitstream. Returns `(ogg_payload, embedded_loop_bytes)`.
+pub(crate) fn unwrap_ogg_bytes(bytes: &[u8]) -> Option<(&[u8], Option<(u32, u32)>)> {
+    if bytes.starts_with(b"OggS") {
+        return Some((bytes, None));
+    }
+    if bytes.len() > 12 && bytes.starts_with(b"BGM ") && bytes[12..].starts_with(b"OggS") {
+        let loop_start = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let loop_end = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let loop_range = (loop_end > loop_start).then_some((loop_start, loop_end));
+        return Some((&bytes[12..], loop_range));
+    }
+    None
+}
+
 fn is_asf_container(bytes: &[u8]) -> bool {
     bytes.len() >= 16 && bytes.starts_with(&[0x30, 0x26, 0xB2, 0x75])
 }
 
 fn is_encoded_audio(bytes: &[u8]) -> bool {
     is_asf_container(bytes)
-        || bytes.starts_with(b"OggS")
+        || unwrap_ogg_bytes(bytes).is_some()
         || bytes.starts_with(b"RIFF")
         || bytes.starts_with(b"ID3")
         || bytes.starts_with(&[0xFF, 0xFB])
@@ -1721,6 +1911,27 @@ mod tests {
     }
 
     #[test]
+    fn inline_streaming_ogg_plays_loops_and_reports_pcm_format() {
+        let bytes = include_bytes!("../tests/fixtures/stereo-tones.ogg");
+        let mut audio = AudioSystem::new(AudioConfig { enabled: true }).unwrap();
+        let sink = audio.host_sink();
+        let handle = audio
+            .load_inline_streaming_ogg("BGM01.OGG", bytes, PalSoundGroup::GROUP3)
+            .unwrap()
+            .expect("vorbis ogg streams inline");
+        let format = audio.source_format(handle).unwrap().unwrap();
+        assert_eq!(format.kind, PcmSourceKind::Ogg);
+        audio.play_fade(handle, true, 0).unwrap();
+        let mut out = vec![0i16; 4096];
+        sink.render_i16(&mut out);
+        assert!(
+            out.iter().any(|&sample| sample.abs() > 100),
+            "inline Ogg stream should emit audible PCM"
+        );
+        assert!(audio.is_playing(handle).unwrap());
+    }
+
+    #[test]
     fn bgm_csv_rows_are_sample_loop_points() {
         let csv = b"//name,intro,loop_start,loop_end\r\n\"BGM01\",0,0,7931200\r\n\"bgm007.ogg\",0,562275,5325075\r\n\"BGM00\",0,0,0\r\n";
         let table = parse_bgm_csv(csv);
@@ -1853,6 +2064,47 @@ mod tests {
         let sounds = [decode_static_sound(&clip).expect("wav")];
         let mixed = mix_static_sounds(&sounds).expect("one");
         assert_eq!(mixed.frames.len(), sounds[0].frames.len());
+    }
+
+    #[cfg(feature = "host-audio")]
+    #[test]
+    fn split_bgm_sink_isolates_group3_and_tracks_revision_and_bus_gain() {
+        let mut audio = AudioSystem::new(AudioConfig::default()).expect("audio");
+        let main_sink = audio.host_sink();
+        let bgm_sink = audio.enable_bgm_sink();
+        let rev0 = audio.bgm_revision();
+
+        let bgm_handle = audio
+            .load_static_data("BGM01.OGG", constant_sound(), PalSoundGroup::GROUP3)
+            .expect("load bgm");
+        audio.play(bgm_handle, true).expect("play bgm");
+        assert_ne!(audio.bgm_revision(), rev0);
+
+        let mut main_pcm = [0i16; 1024];
+        let mut bgm_pcm = [0i16; 1024];
+        main_sink.render_i16(&mut main_pcm);
+        bgm_sink.render_i16(&mut bgm_pcm);
+        assert!(main_pcm.iter().all(|&s| s == 0), "group-3 BGM must not leak into main sink");
+        assert!(bgm_pcm.iter().any(|&s| s.abs() > 1000), "group-3 BGM must render on bgm sink");
+
+        let sfx_handle = audio
+            .load_static_data("SE01.WAV", constant_sound(), PalSoundGroup::GROUP4)
+            .expect("load se");
+        let rev_before_se = audio.bgm_revision();
+        audio.play(sfx_handle, false).expect("play se");
+        assert_eq!(audio.bgm_revision(), rev_before_se);
+        main_sink.render_i16(&mut main_pcm);
+        assert!(main_pcm.iter().any(|&s| s.abs() > 1000), "group-4 SE must render on main sink");
+
+        assert!((audio.bgm_bus_gain() - 1.0).abs() < 0.01);
+        audio.set_group_volume(PalSoundGroup::GROUP3, PalVolume::from_raw(5_000)).unwrap();
+        assert!((audio.bgm_bus_gain() - 0.5).abs() < 0.02);
+        audio.set_primary_volume(PalVolume::from_raw(0)).unwrap();
+        assert_eq!(audio.bgm_bus_gain(), 0.0);
+
+        let rev_before_stop = audio.bgm_revision();
+        audio.stop(bgm_handle).expect("stop bgm");
+        assert_ne!(audio.bgm_revision(), rev_before_stop);
     }
 
     fn pcm16_wav(rate: u32, samples: &[i16]) -> Vec<u8> {

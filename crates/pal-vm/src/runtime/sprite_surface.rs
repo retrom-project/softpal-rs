@@ -55,8 +55,12 @@ impl ScriptRuntime {
         nls: Nls,
         sprites: Option<&mut SpriteSystem>,
     ) -> ExtCallOutcome {
-        let args = self.pop_ext_args(6);
-        if args.len() != 6 {
+        let arity = assets
+            .script_arity(3, 40)
+            .filter(|&count| matches!(count, 2 | 6))
+            .unwrap_or(6);
+        let args = self.pop_ext_args(arity);
+        if args.len() != arity {
             return ExtCallOutcome::Block;
         }
         let slot = args[0];
@@ -70,18 +74,21 @@ impl ScriptRuntime {
                 .and_then(|value| parse_paint_color(&value))
                 .unwrap_or(0)
         };
-        let rect = if args[2..].iter().all(|&v| v == 0) {
+        let rect = if arity == 2 || args[2..].iter().all(|&v| v == 0) {
             None
         } else {
             Some(PalRect::new(args[2], args[3], args[4], args[5]))
         };
-        if let (Some(sprites), Some(handle)) = (sprites, self.game_sprites.get(&slot).copied()) {
+        if let Some(sprites) = sprites {
             // Save thumbnails/text are currently separate sprites above their
-            // canvas. A full clear must remove these overlay representations.
+            // canvas. A full clear must remove these overlay representations
+            // even when the backing canvas slot failed to open or was cleared.
             if rect.is_none() {
                 self.clear_save_drawings(sprites, slot);
             }
-            sprites.paint_rect(handle, rect, PalColor(color));
+            if let Some(handle) = self.game_sprites.get(&slot).copied() {
+                sprites.paint_rect(handle, rect, PalColor(color));
+            }
         }
         ExtCallOutcome::Value(1)
     }

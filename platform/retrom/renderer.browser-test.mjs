@@ -22,6 +22,9 @@ export function checkRenderer() {
   const equal=(actual,expected)=>{if(actual.some((v,i)=>Math.abs(v-expected[i])>1))throw new Error('RENDERER_PIXELS_MISMATCH:'+JSON.stringify(actual));};
   renderer.render(1,2,2);
   equal(pixels(),[0,0,255,255,255,255,0,255,255,0,0,255,0,255,0,255]);
+  // Identical scene skips redundant redraws while preserving rendered pixels.
+  renderer.render(1,2,2);
+  equal(pixels(),[0,0,255,255,255,255,0,255,255,0,0,255,0,255,0,255]);
   heap.fill(255,1024,1040);generation++;renderer.render(1,2,2);equal(pixels(),Array(16).fill(255));
   solid=true;renderer.render(1,2,2);equal(pixels(),Array(4).fill([128,0,127,255]).flat());
   if(gl.getError()!==gl.NO_ERROR)throw new Error('RENDERER_WEBGL_ERROR');

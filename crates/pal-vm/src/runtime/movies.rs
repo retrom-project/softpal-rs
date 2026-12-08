@@ -91,15 +91,20 @@ impl ScriptRuntime {
         let skip_mask = if assets.extended_softpal { 0x30 } else { 0x10 };
         if self.dispatch_skip_state() & skip_mask != 0 { return ExtCallOutcome::Continue; }
         let Some(mut name) = self.resolve_resource_string(args[0], assets, nls) else { return ExtCallOutcome::Continue; };
+        self.mark_resource_accessed(args[0], &name);
         if assets.registered_softpal {
             if let Some(dot) = name.rfind('.') {
                 if !name[dot..].contains(['/', '\\']) { name.truncate(dot); }
             }
         }
         let (Some(resources), Some(sprites)) = (resource_manager, sprites) else { return ExtCallOutcome::Continue; };
-        // The EXE probes these three suffixes, in this order. Explicit suffixes
-        // are stripped only by the newer wrapper; PAL itself takes a filename.
-        let asset = [".wmv", ".mpg", ".avi"].into_iter().find_map(|ext| resources.open(&format!("{name}{ext}")).ok());
+        // The EXE probes these three suffixes, in this order. Older scripts may
+        // already include the extension (e.g. `OPENING.MPG`), so fall back to
+        // opening the verbatim name directly when suffix probing misses.
+        let asset = [".wmv", ".mpg", ".avi"]
+            .into_iter()
+            .find_map(|ext| resources.open(&format!("{name}{ext}")).ok())
+            .or_else(|| resources.open(&name).ok());
         let Some(asset) = asset else {
             log::warn!("movie_play could not find a supported movie for {name:?}");
             return ExtCallOutcome::Continue;
@@ -130,24 +135,33 @@ impl ScriptRuntime {
     pub(super) fn ext_msp_set_loop_sp_ep(&mut self, assets: &CoreAssets, nls: Nls,
         resource_manager: Option<&mut ResourceManager>, sprites: Option<&mut SpriteSystem>,
         task_system: Option<&mut TaskSystem>) -> ExtCallOutcome {
-        let args = self.pop_ext_args(8);
-        if args.len() != 8 { return ExtCallOutcome::Block; }
+        let arity = assets
+            .script_arity(11, 1)
+            .filter(|&count| matches!(count, 5 | 8))
+            .unwrap_or(8);
+        let args = self.pop_ext_args(arity);
+        if args.len() != arity { return ExtCallOutcome::Block; }
         if !(0..128).contains(&args[1]) { return self.msp_load_result(assets, false); }
+        let (sprite_args, loop_mode, loop_start, loop_end) = if arity == 5 {
+            (&args[..4], args[4], 0, 0)
+        } else {
+            (&args[..5], args[5], args[6], args[7])
+        };
         // The native wrapper delegates image selection and placement to the
-        // ordinary five-argument sprite loader, including its MPEG suffix path.
-        self.stack.extend(args[..5].iter().rev().copied());
-        self.ext_sp_set(5, assets, nls, resource_manager, sprites, task_system, false);
+        // ordinary sprite loader, including its MPEG suffix path.
+        self.stack.extend(sprite_args.iter().rev().copied());
+        self.ext_sp_set(sprite_args.len(), true, assets, nls, resource_manager, sprites, task_system, false);
         let mut played = false;
         if let Some(state) = self.game_msprites.get_mut(&args[1]) {
             if let Some(handle) = state.handle {
-                self.msprite_system.set_loop_point(handle, args[6], args[7]);
-                played = self.msprite_system.play(handle, args[5]);
+                self.msprite_system.set_loop_point(handle, loop_start, loop_end);
+                played = self.msprite_system.play(handle, loop_mode);
                 state.playing = played;
                 state.finished = false;
-                state.loop_mode = args[5];
-                state.last_play = args[5];
-                state.loop_start = args[6];
-                state.loop_end = args[7];
+                state.loop_mode = loop_mode;
+                state.last_play = loop_mode;
+                state.loop_start = loop_start;
+                state.loop_end = loop_end;
             }
         }
         self.msp_load_result(assets, played)

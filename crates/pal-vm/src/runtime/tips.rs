@@ -1179,12 +1179,14 @@ mod tests {
             script: empty_asset("Script.src"),
             file_dat: empty_asset("File.dat"),
             text_dat: empty_asset("Text.dat"),
+            text_overlay: Default::default(),
             mem_dat: empty_asset("Mem.dat"),
             point_dat: empty_asset("Point.dat"),
             graphic_dat: None,
             text_dat_multilingual: false,
             file_dat_layout: FileDatLayout::default(),
             native_product_value: None,
+            native_product_candidates: Vec::new(),
             movie_play_argument_count: 2,
             window_title_argument_count: 2,
         script_check_value: 0,
@@ -1194,6 +1196,7 @@ mod tests {
             registered_softpal: false,
             point_table: PointTable::parse(&[]).unwrap(),
             graphic_index: None,
+            script_extcall_arities: std::collections::BTreeMap::new(),
         };
         let mut vm = runtime();
         // Native pop order: size, body x/y, width/height, name x/y, pitch.

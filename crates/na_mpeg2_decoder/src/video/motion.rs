@@ -188,6 +188,22 @@ impl MotionCompensator {
         let dst_x = mb_x * 16;
         let dst_y = if field_based { mb_y * 8 } else { mb_y * 16 };
 
+        // Reference planes stay macroblock-aligned even when `ref_frame.width/height`
+        // carry the cropped display dimensions. Motion compensation clamps to the
+        // coded macroblock extent so non-multiple-of-16 streams match FFmpeg.
+        let ref_coded_w = ref_frame.linesize_y as isize;
+        let ref_coded_h = if ref_frame.linesize_y > 0 {
+            (ref_frame.data_y.len() / ref_frame.linesize_y) as isize
+        } else {
+            ref_frame.height as isize
+        };
+        let ref_coded_uv_w = ref_frame.linesize_u as isize;
+        let ref_coded_uv_h = if ref_frame.linesize_u > 0 {
+            (ref_frame.data_u.len() / ref_frame.linesize_u) as isize
+        } else {
+            (ref_frame.height >> chroma_y_shift) as isize
+        };
+
         // Luma
         {
             let dst_plane = &mut cur.data_y;
@@ -197,8 +213,8 @@ impl MotionCompensator {
                 stride_y,
                 &src_plane[ref_base_y..],
                 ref_stride_y,
-                ref_frame.width as isize,
-                ref_frame.height as isize,
+                ref_coded_w,
+                ref_coded_h,
                 dst_x,
                 dst_y,
                 src_x as isize,
@@ -230,8 +246,8 @@ impl MotionCompensator {
                 stride_uv,
                 &src_u[ref_base_uv..],
                 ref_stride_uv,
-                (ref_frame.width >> chroma_x_shift) as isize,
-                (ref_frame.height >> chroma_y_shift) as isize,
+                ref_coded_uv_w,
+                ref_coded_uv_h,
                 dst_x_uv,
                 dst_y_uv,
                 uvsrc_x as isize,
@@ -254,8 +270,8 @@ impl MotionCompensator {
                 stride_uv,
                 &src_v[ref_base_uv..],
                 ref_stride_uv,
-                (ref_frame.width >> chroma_x_shift) as isize,
-                (ref_frame.height >> chroma_y_shift) as isize,
+                ref_coded_uv_w,
+                ref_coded_uv_h,
                 dst_x_uv,
                 dst_y_uv,
                 uvsrc_x as isize,

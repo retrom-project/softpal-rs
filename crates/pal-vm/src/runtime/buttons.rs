@@ -317,9 +317,9 @@ impl ScriptRuntime {
 
     pub(super) fn poll_button_reactions(
         &mut self, mut audio: Option<&mut AudioSystem>, input: &PalInputState,
-    ) -> bool {
+    ) -> Vec<i32> {
         let groups: Vec<_> = self.pending_button_reactions.keys().copied().collect();
-        let mut completed = false;
+        let mut completed = Vec::new();
         for group in groups {
             if self.button_groups.get(&group).is_some_and(|state| state.locked) { continue; }
             let Some(index) = self.take_button_reaction(group, audio.as_deref_mut()) else { continue; };
@@ -338,7 +338,7 @@ impl ScriptRuntime {
                 self.system_button_blocked_at = Some(self.pal_time_ms);
                 self.button_input_block_duration = 100;
             }
-            completed = true;
+            completed.push(group);
         }
         completed
     }

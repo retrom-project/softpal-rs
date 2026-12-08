@@ -10,7 +10,9 @@ pub(super) struct SelectSubsystemState {
     locked: bool,
     process: [u32; 3], // enter, leave, choose point ids
     options: Vec<SelectOption>,
-    collecting: bool,
+    pub(super) collecting: bool,
+    pub(super) legacy_jmp_target: bool,
+    pub(super) pending_point_id: Option<u32>,
     active: bool,
     declarations: usize,
     key: u32, // current reaction in low word, previous reaction in high word
@@ -35,12 +37,14 @@ mod tests {
             script: asset("Script.src", script),
             file_dat: asset("File.dat", Vec::new()),
             text_dat: asset("Text.dat", b"first choice\0second choice\0".to_vec()),
+            text_overlay: Default::default(),
             mem_dat: asset("Mem.dat", Vec::new()),
             point_dat: asset("Point.dat", points.clone()),
             graphic_dat: None,
             text_dat_multilingual: false,
             file_dat_layout: FileDatLayout::default(),
             native_product_value: None,
+            native_product_candidates: Vec::new(),
             movie_play_argument_count: 2,
             window_title_argument_count: 2,
         script_check_value: 0,
@@ -50,6 +54,7 @@ mod tests {
             registered_softpal: false,
             point_table: PointTable::parse(&points).unwrap(),
             graphic_index: None,
+            script_extcall_arities: std::collections::BTreeMap::new(),
         }
     }
 
@@ -563,6 +568,147 @@ mod tests {
         );
         assert_eq!(sprites.len(), 0);
     }
+
+    #[test]
+    fn legacy_zero_arg_select_captures_inline_jmp_point_targets_without_jumping() {
+        // Legacy PAL 224/236 layout: 6:1(), then for each option:
+        // push row; push flags; push y; push x; jmp_point target; push text; 6:2();
+        // followed by 6:3() commit.
+        let mut script = b"Sv20".to_vec();
+        words(&mut script, &[0, 12]);
+        ext(&mut script, 1, &[], 0);
+        // Option 0: x=50, y=80, flags=0xff, row=0, target=point 1, text=0 ("first choice")
+        words(&mut script, &[0x1001f, 0, 0x1001f, 0xff, 0x1001f, 80, 0x1001f, 50]);
+        words(&mut script, &[0x10009, 1]);
+        words(&mut script, &[0x1001f, 0]);
+        words(&mut script, &[0x10017, 0x60002, 0]);
+        // Option 1: x=50, y=140, flags=0xff, row=0, target=point 2, text=13 ("second choice")
+        words(&mut script, &[0x1001f, 0, 0x1001f, 0xff, 0x1001f, 140, 0x1001f, 50]);
+        words(&mut script, &[0x10009, 2]);
+        words(&mut script, &[0x1001f, 13]);
+        words(&mut script, &[0x10017, 0x60002, 0]);
+        let commit_pc = script.len() as u32;
+        ext(&mut script, 3, &[], 0);
+        words(&mut script, &[0x10015]);
+        let target1_pc = script.len() as u32;
+        words(&mut script, &[0x10001, 0x40000007, 111, 0x10015]);
+        let target2_pc = script.len() as u32;
+        words(&mut script, &[0x10001, 0x40000007, 222, 0x10015]);
+
+        let points: Vec<u8> = [target2_pc - 12, target1_pc - 12]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut assets = assets(script.clone(), points);
+        assets.script_extcall_arities = crate::assets::scan_script_extcall_arities(&script);
+        let config = ScriptRuntimeConfig::default();
+        let mut runtime = ScriptRuntime::boot(12, config.clone());
+        let mut sprites = SpriteSystem::new();
+
+        runtime
+            .run_frame_with_resources(&assets, None, Some(&mut sprites), None, None, None, &config)
+            .unwrap();
+        assert_eq!(runtime.pc, commit_pc, "inline jmp_point must be captured, not executed");
+        assert_eq!(runtime.select_state.options.len(), 2);
+        assert!(runtime.stack.is_empty());
+
+        runtime.resolve_pending_wait();
+        let click_second = mouse(55, 145, true);
+        runtime
+            .run_frame_with_resources(
+                &assets,
+                None,
+                Some(&mut sprites),
+                None,
+                None,
+                Some(&click_second),
+                &config,
+            )
+            .unwrap();
+        assert_eq!(runtime.pc, target2_pc);
+        runtime.resolve_pending_wait();
+        runtime
+            .run_frame_with_resources(&assets, None, Some(&mut sprites), None, None, None, &config)
+            .unwrap();
+        assert_eq!(runtime.vars[7], 222);
+    }
+
+    #[test]
+    fn modern_one_arg_select_executes_real_jmp_point_branch_inside_collecting_block() {
+        // Modern PAL 284 scripts can branch over alternate 6:2 options using
+        // real jmp_point inside a 6:1(1)..6:3() block.
+        let mut script = b"Sv20".to_vec();
+        words(&mut script, &[0, 12]);
+        ext(&mut script, 1, &[1], 0);
+        ext(&mut script, 2, &[0, 1, 50, 80, 3, 0], 0);
+        // Real jump to point 2 (skips the second option!)
+        words(&mut script, &[0x10009, 2]);
+        ext(&mut script, 2, &[13, 1, 50, 140, 3, 0], 0);
+        let commit_pc = script.len() as u32;
+        ext(&mut script, 3, &[], 0);
+        words(&mut script, &[0x10015]);
+        let target1_pc = script.len() as u32;
+        words(&mut script, &[0x10015]);
+
+        let points: Vec<u8> = [commit_pc - 12, target1_pc - 12]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut assets = assets(script.clone(), points);
+        assets.script_extcall_arities = crate::assets::scan_script_extcall_arities(&script);
+        let config = ScriptRuntimeConfig::default();
+        let mut runtime = ScriptRuntime::boot(12, config.clone());
+        let mut sprites = SpriteSystem::new();
+
+        runtime
+            .run_frame_with_resources(&assets, None, Some(&mut sprites), None, None, None, &config)
+            .unwrap();
+        assert_eq!(runtime.pc, commit_pc);
+        assert_eq!(
+            runtime.select_state.options.len(),
+            1,
+            "modern 6:1(1) block must execute real jmp_point branch"
+        );
+    }
+
+    #[test]
+    fn pal239_zero_arg_select_with_six_arg_add_executes_real_jmp_point() {
+        // PAL 239 (e.g. Flyable CandyHeart) pairs zero-arg `6:1()` with
+        // standard 6-arg `6:2(...)` and uses `jmp_point` for real control flow.
+        let mut script = b"Sv20".to_vec();
+        words(&mut script, &[0, 12]);
+        ext(&mut script, 1, &[], 0);
+        ext(&mut script, 2, &[0, 1, 50, 80, 3, 0], 0);
+        words(&mut script, &[0x10009, 2]);
+        ext(&mut script, 2, &[13, 1, 50, 140, 3, 0], 0);
+        let commit_pc = script.len() as u32;
+        ext(&mut script, 3, &[], 0);
+        words(&mut script, &[0x10015]);
+        let target1_pc = script.len() as u32;
+        words(&mut script, &[0x10015]);
+
+        let points: Vec<u8> = [commit_pc - 12, target1_pc - 12]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut assets = assets(script.clone(), points);
+        assets.script_extcall_arities = crate::assets::scan_script_extcall_arities(&script);
+        assert_eq!(assets.script_arity(6, 1), Some(0));
+        assert_eq!(assets.script_arity(6, 2), Some(6));
+        let config = ScriptRuntimeConfig::default();
+        let mut runtime = ScriptRuntime::boot(12, config.clone());
+        let mut sprites = SpriteSystem::new();
+
+        runtime
+            .run_frame_with_resources(&assets, None, Some(&mut sprites), None, None, None, &config)
+            .unwrap();
+        assert_eq!(runtime.pc, commit_pc);
+        assert_eq!(
+            runtime.select_state.options.len(),
+            1,
+            "PAL 239 6:1(0) + 6:2(6) must not swallow real jmp_point branches"
+        );
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -600,13 +746,24 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(1)
             }
             1 => {
-                let args = self.pop_ext_args(1);
-                if args.len() != 1 {
+                let arity = assets
+                    .script_arity(6, 1)
+                    .filter(|&count| count <= 1)
+                    .unwrap_or(1);
+                let args = self.pop_ext_args(arity);
+                if args.len() != arity {
                     return ExtCallOutcome::Block;
                 }
                 self.release_select_sprites(sprites.as_deref_mut());
                 self.select_state.options.clear();
                 self.select_state.collecting = true;
+                // Only legacy PAL 224/236 builds encode each option target as an
+                // inline `opcode 9` (`jmp_point`) immediately before `push text; 6:2`
+                // (so `6:2` has raw arity 1). PAL 239 (`6:1` arity 0, `6:2` arity 6)
+                // and newer builds push all 6 arguments directly and use `jmp_point`
+                // for ordinary control flow inside the select block.
+                self.select_state.legacy_jmp_target = assets.script_arity(6, 2) == Some(1);
+                self.select_state.pending_point_id = None;
                 self.select_state.active = false;
                 self.select_state.declarations = 0;
                 self.select_state.key = 0;
@@ -614,17 +771,31 @@ impl ScriptRuntime {
                 self.select_state.navigation_index = -1;
                 self.select_state.mouse_position = None;
                 // 0x436240 calls 0x439C10 with this argument: ADV visibility.
-                self.text_state.visible = args[0] != 0;
+                // Legacy zero-argument `_select_clear` keeps the text window visible.
+                self.text_state.visible = args.first().copied().unwrap_or(1) != 0;
                 self.text_state.show_wait_mark = false;
                 self.text_state.reveal_enabled = false;
                 self.text_state.dirty = true;
                 ExtCallOutcome::Value(1)
             }
             2 => {
-                let args = self.pop_ext_args(6);
-                if args.len() != 6 || !self.select_state.collecting {
-                    return ExtCallOutcome::Block;
-                }
+                // Legacy PAL 224/236 builds emit `push row; push flags; push y;
+                // push x; jmp_point <target>; push text; extcall 6:2`, leaving
+                // five values on the stack while `jmp_point` supplies the target
+                // point id captured in `pending_point_id`.
+                let args = if let Some(point_id) = self.select_state.pending_point_id.take() {
+                    let raw = self.pop_ext_args(5);
+                    if raw.len() != 5 || !self.select_state.collecting {
+                        return ExtCallOutcome::Block;
+                    }
+                    vec![raw[0], point_id as i32, raw[1], raw[2], raw[3], raw[4]]
+                } else {
+                    let args = self.pop_ext_args(6);
+                    if args.len() != 6 || !self.select_state.collecting {
+                        return ExtCallOutcome::Block;
+                    }
+                    args
+                };
                 self.select_state.declarations += 1;
                 if self.select_state.declarations > 16 {
                     return ExtCallOutcome::Block;
@@ -646,6 +817,8 @@ impl ScriptRuntime {
             3 => {
                 if self.select_state.collecting {
                     self.select_state.collecting = false;
+                    self.select_state.legacy_jmp_target = false;
+                    self.select_state.pending_point_id = None;
                     self.select_state.active = true;
                     // Ignore the click which arrived at this new choice block.
                     self.pc = self.pc.saturating_sub(self.extcall_instruction_size);
@@ -662,6 +835,8 @@ impl ScriptRuntime {
                 self.release_select_sprites(sprites);
                 self.select_state.active = false;
                 self.select_state.collecting = false;
+                self.select_state.legacy_jmp_target = false;
+                self.select_state.pending_point_id = None;
                 ExtCallOutcome::Value(1)
             }
             5 => {
@@ -703,7 +878,7 @@ impl ScriptRuntime {
                 -1
             }),
             // These are shared skip/auto handlers, not select locks.
-            12..=16 => self.dispatch_font_system_stub(index - 12, input),
+            12..=16 => self.dispatch_font_system_stub(index - 12, Some(assets), None, input),
             17 => ExtCallOutcome::Value(self.system_state.auto_speed_percent()),
             _ => ExtCallOutcome::Skip,
         }
@@ -727,6 +902,8 @@ impl ScriptRuntime {
         self.release_select_sprites(sprites);
         self.select_state.options.clear();
         self.select_state.collecting = false;
+        self.select_state.legacy_jmp_target = false;
+        self.select_state.pending_point_id = None;
         self.select_state.active = false;
         self.select_state.declarations = 0;
         self.select_state.key = 0;

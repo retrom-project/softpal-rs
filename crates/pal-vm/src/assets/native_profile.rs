@@ -272,7 +272,7 @@ fn video_play_argument_count(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-pub(crate) fn movie_play_argument_count(root: &Path) -> usize {
+pub(crate) fn movie_play_argument_count_opt(root: &Path) -> Option<usize> {
     let mut selected = None;
     for name in PAL_PATHS {
         let path = root.join(name);
@@ -280,11 +280,15 @@ pub(crate) fn movie_play_argument_count(root: &Path) -> usize {
         if size > 16 * 1024 * 1024 {continue;}
         let Ok(bytes) = vfs::read_all(&path) else {continue;};
         if let Some(count) = video_play_argument_count(&bytes) {
-            if selected.is_some_and(|previous| previous != count) {return 2;}
+            if selected.is_some_and(|previous| previous != count) {return None;}
             selected = Some(count);
         }
     }
-    selected.unwrap_or(2)
+    selected
+}
+
+pub(crate) fn movie_play_argument_count(root: &Path) -> usize {
+    movie_play_argument_count_opt(root).unwrap_or(2)
 }
 
 #[cfg(test)]

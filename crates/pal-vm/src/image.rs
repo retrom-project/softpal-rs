@@ -9,6 +9,31 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
 }
 
+pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 0x20 && bytes.get(0..3) == Some(b"GE ") {
+        let width = u32::from_le_bytes([bytes[0x0C], bytes[0x0D], bytes[0x0E], bytes[0x0F]]);
+        let height = u32::from_le_bytes([bytes[0x10], bytes[0x11], bytes[0x12], bytes[0x13]]);
+        if width > 0 && height > 0 {
+            return Some((width, height));
+        }
+    }
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if width > 0 && height > 0 {
+            return Some((width, height));
+        }
+    }
+    if bytes.len() >= 26 && bytes.starts_with(b"BM") {
+        let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        if width > 0 && height > 0 {
+            return Some((width as u32, height));
+        }
+    }
+    None
+}
+
 pub fn decode_image(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return png::decode(bytes);
@@ -392,7 +417,34 @@ fn decode_pgd_ge(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
     let cell_height = read_u32(bytes, 0x18)?.max(1);
     let method = read_u16(bytes, 0x1C)?;
     let unpacked_size = read_u32(bytes, 0x20)? as usize;
-    let rgba = if method == 3 {
+    let rgba = if method == 0 {
+        let pixel_count = width
+            .checked_mul(height)
+            .ok_or_else(|| anyhow::anyhow!("PGD/GE dimensions overflow"))?;
+        let raw = bytes
+            .get(0x28..)
+            .ok_or_else(|| anyhow::anyhow!("PGD/GE raw payload out of bounds"))?;
+        let length = bounded_rgba_len(width as u32, height as u32)?;
+        image_allocation_begin(length);
+        let mut pixels = vec![0u8; length];
+        if raw.len() == pixel_count.saturating_mul(4) {
+            for (dst, src) in pixels.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+                dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+            }
+        } else if raw.len() == pixel_count.saturating_mul(3) {
+            for (dst, src) in pixels.chunks_exact_mut(4).zip(raw.chunks_exact(3)) {
+                dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+            }
+        } else {
+            anyhow::bail!(
+                "PGD/GE raw payload size mismatch: got {}, expected {} or {}",
+                raw.len(),
+                pixel_count.saturating_mul(4),
+                pixel_count.saturating_mul(3),
+            );
+        }
+        pixels
+    } else if method == 3 {
         let mut stream = GeStream::new(Cursor::new(bytes, 0x28), unpacked_size);
         let mut header = [0u8; 8];
         for byte in &mut header { *byte = stream.read()?; }
@@ -458,6 +510,9 @@ fn image_allocation_begin(bytes: usize) {
 }
 
 fn unpack_ge_pre(input: &mut Cursor<'_>, unpacked_size: usize) -> anyhow::Result<Vec<u8>> {
+    if unpacked_size > MAX_RASTER_BYTES {
+        anyhow::bail!("PGD/GE unpacked size exceeds limit: {unpacked_size}");
+    }
     image_allocation_begin(unpacked_size);
     let mut output = vec![0u8; unpacked_size];
     let mut dst = 0usize;
@@ -619,5 +674,37 @@ impl<'a> Cursor<'a> {
         dst.copy_from_slice(src);
         self.pos = end;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_ge_method0(width: u32, height: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x28 + payload.len()];
+        bytes[0..4].copy_from_slice(b"GE \0");
+        bytes[0x0C..0x10].copy_from_slice(&width.to_le_bytes());
+        bytes[0x10..0x14].copy_from_slice(&height.to_le_bytes());
+        bytes[0x14..0x18].copy_from_slice(&width.to_le_bytes());
+        bytes[0x18..0x1C].copy_from_slice(&height.to_le_bytes());
+        bytes[0x1C..0x1E].copy_from_slice(&0u16.to_le_bytes());
+        bytes[0x20..0x28].copy_from_slice(&[0xFF; 8]);
+        bytes[0x28..].copy_from_slice(payload);
+        bytes
+    }
+
+    #[test]
+    fn decodes_uncompressed_pgd_ge_method0_bgra_and_bgr() {
+        let bgra = build_ge_method0(2, 1, &[10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!(probe_image_dimensions(&bgra), Some((2, 1)));
+        let decoded = decode_image(&bgra).expect("decodes 32-bit method 0 PGD");
+        assert_eq!(decoded.width, 2);
+        assert_eq!(decoded.height, 1);
+        assert_eq!(decoded.rgba, vec![30, 20, 10, 40, 70, 60, 50, 80]);
+
+        let bgr = build_ge_method0(2, 1, &[1, 2, 3, 4, 5, 6]);
+        let decoded = decode_image(&bgr).expect("decodes 24-bit method 0 PGD");
+        assert_eq!(decoded.rgba, vec![3, 2, 1, 255, 6, 5, 4, 255]);
     }
 }
