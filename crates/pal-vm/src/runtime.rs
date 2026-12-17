@@ -893,6 +893,7 @@ struct TextSubsystemState {
     base: i32,
     icon: i32,
     button: i32,
+    line_interval: i32,
     history_enabled: bool,
     voice_cut_enabled: bool,
     voice_enabled: bool,
@@ -1005,6 +1006,7 @@ impl Default for TextSubsystemState {
             base: 0,
             icon: 0,
             button: 0,
+            line_interval: 0,
             history_enabled: true,
             voice_cut_enabled: false,
             voice_enabled: true,
@@ -5541,6 +5543,28 @@ impl ScriptRuntime {
                 self.registered_text_animation = Some(TextAnimationMode { kind: args[0], fade: args[1] != 0, space_skip: args[2] != 0 });
                 self.text_state.dirty = true;
                 return ExtCallOutcome::Continue;
+            }
+            (2, 50) if !assets.registered_softpal && assets.script_arity(2, 50) != Some(1) => {
+                // Modern SoftPAL `text_set_line_interval(interval, widthOffset, heightOffset)`
+                // (verified in shin-neko.exe cat2[50] @ 0x44D920): pops 3 words, updates
+                // line interval state, and writes the previous interval to the destination.
+                // Older registered SoftPAL builds alias primary opcode 260 -> (2, 50) as
+                // 1-arg `voice_set_volume`, which remains handled below when
+                // `assets.registered_softpal` is true or script arity is 1.
+                let args = self.pop_ext_args(3);
+                if args.len() != 3 {
+                    return ExtCallOutcome::Block;
+                }
+                let previous = self.text_state.line_interval;
+                self.text_state.line_interval = args[0];
+                self.text_state.dirty = true;
+                log::debug!(
+                    "[trace-text] text_set_line_interval interval={} width_offset={} height_offset={} prev={previous}",
+                    args[0],
+                    args[1],
+                    args[2]
+                );
+                return ExtCallOutcome::Value(previous);
             }
             (3, 59) => {
                 if self.pop_ext_args(2).len() != 2 { return ExtCallOutcome::Block; }
@@ -13208,12 +13232,12 @@ impl ScriptRuntime {
         ExtCallOutcome::Value(1)
     }
 
-    /// Category 3 index 14 is still Blocked.  The latest name table calls it
-    /// `SpMoveEx`, but Game.sqlite handler `sub_427E90` writes the wrapper
-    /// rotation lanes, not x/y/z position (`wrapper[10..12]` and float lanes
-    /// `33..35`).  Applying it as movement corrupts scene placement, so the
-    /// portable runtime keeps the observable stack discipline and records the
-    /// values until the dispatch-table/name conflict is resolved against the IDB.
+    /// Category 3 index 14 (`sp_set_pos` / `sp_set_pos_ex`):
+    /// - 3-arg 2D builds (e.g. `FH.exe 0x411DA0`): `_sp_set_pos(slot, x, y)`.
+    /// - 4-arg 3D builds (e.g. `shin-neko.exe cat3[14] @ 0x4301E0`,
+    ///   `"sp_set_pos_ex %d, %d, %d, %d"`): pops `(slot, x, y, z)` and writes
+    ///   absolute sprite position lanes. Rotation belongs to category 3 index 18
+    ///   (`sp_set_rotate`, `sub_427E90`).
     fn ext_sp_move_ex(
         &mut self,
         assets: &CoreAssets,
@@ -13232,31 +13256,34 @@ impl ScriptRuntime {
         let y = args[2];
         let z = args.get(3).copied().unwrap_or(0);
         log::debug!(
-            "[trace-sprite] sp_move_ex/rotate-conflict pc=0x{:08X} slot={slot} args=({x},{y},{z})",
+            "[trace-sprite] sp_set_pos_ex pc=0x{:08X} slot={slot} arity={arity} pos=({x},{y},{z})",
             self.pc
         );
-        if arity == 3 {
-            // Older 2D SoftPAL builds (e.g. FH.exe 0x411DA0) bind 3:14 to
-            // `_sp_set_pos(slot, x, y)` calling `PalSpriteSetPos`.
-            let (logical_width, logical_height) = self.logical_size();
-            let sx = scale_script_x(x, logical_width);
-            let sy = scale_script_y(y, logical_height);
-            if let (Some(handle), Some(sprites)) =
-                (self.game_sprites.get(&slot).copied(), sprites)
-            {
-                if let Some(visual) = self.game_sprite_wrapper_visuals.get_mut(&slot) {
-                    visual.native_x = unproject_script_x(sx, logical_width);
-                    visual.native_y = unproject_script_y(sy, logical_height);
-                    let _ = self.commit_game_sprite_wrapper_visual(sprites, slot, handle);
-                } else {
-                    let current_z = sprites.position(handle).map(|pos| pos.z).unwrap_or(0.0);
-                    let _ = sprites.set_pos_float(handle, sx as f32, sy as f32, current_z);
-                }
-            }
-            return ExtCallOutcome::Value(1);
-        }
         if let (Some(handle), Some(sprites)) = (self.game_sprites.get(&slot).copied(), sprites) {
-            sprites.set_rotate_ex(handle, x as f32, y as f32, z as f32);
+            let (logical_width, logical_height) = self.logical_size();
+            let mut used_wrapper = false;
+            if let Some(visual) = self.game_sprite_wrapper_visuals.get_mut(&slot) {
+                let (native_x, native_y) =
+                    native_delta_for_visual(*visual, x, y, logical_width, logical_height);
+                visual.native_x = native_x;
+                visual.native_y = native_y;
+                if arity == 4 {
+                    visual.native_z = z as f32;
+                }
+                used_wrapper = true;
+            }
+            if used_wrapper {
+                let _ = self.commit_game_sprite_wrapper_visual(sprites, slot, handle);
+            } else {
+                let sx = scale_script_x(x, logical_width) as f32;
+                let sy = scale_script_y(y, logical_height) as f32;
+                let sz = if arity == 4 {
+                    z as f32
+                } else {
+                    sprites.position(handle).map(|pos| pos.z).unwrap_or(0.0)
+                };
+                let _ = sprites.set_pos_float(handle, sx, sy, sz);
+            }
         }
         ExtCallOutcome::Value(1)
     }
@@ -24818,6 +24845,70 @@ mod tests {
         assert!((sprite.position.x - 240.0).abs() < 0.01);
         assert!((sprite.position.y - 150.0).abs() < 0.01);
         assert_eq!(sprite.rotation, PalVec3::default());
+    }
+
+    #[test]
+    fn four_arg_sp_set_pos_ex_sets_position_instead_of_rotation() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        runtime.fallback_logical_size = Some((1280, 720));
+        let mut sprites = SpriteSystem::new();
+        let (mut assets, _) = empty_core_assets(false);
+        assets.script_extcall_arities.insert((3, 14), 4);
+        runtime.create_solid_sprite(
+            &mut sprites,
+            78,
+            4,
+            true,
+            8,
+            8,
+            0,
+            255,
+            255,
+            0,
+            0,
+            "#FFFF0000",
+            None,
+        );
+        // Push (z, y, x, slot) -> pops slot=78, x=72, y=136, z=0
+        runtime.stack.extend([0, 136, 72, 78]);
+        assert_eq!(
+            runtime.ext_sp_move_ex(&assets, Some(&mut sprites)),
+            ExtCallOutcome::Value(1)
+        );
+        let sprite = sprites.get(runtime.game_sprites[&78]).unwrap();
+        assert!((sprite.position.x - 72.0).abs() < 0.01);
+        assert!((sprite.position.y - 136.0).abs() < 0.01);
+        assert!((sprite.position.z - 0.0).abs() < 0.01);
+        assert_eq!(sprite.rotation, PalVec3::default());
+    }
+
+    #[test]
+    fn modern_cat2_index50_is_text_set_line_interval_and_preserves_voice_volume() {
+        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
+        let (mut assets, points) = empty_core_assets(false);
+        assets.script_extcall_arities.insert((2, 50), 3);
+        runtime.text_state.voice_volume = 80;
+        // Push (heightOffset=2, widthOffset=2, interval=2)
+        runtime.stack.extend([2, 2, 2]);
+        let outcome = runtime.dispatch_extcall(
+            2,
+            50,
+            &[],
+            &assets,
+            &points,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(outcome, ExtCallOutcome::Value(0));
+        assert!(runtime.stack.is_empty(), "must pop all 3 line-interval args");
+        assert_eq!(runtime.text_state.line_interval, 2);
+        assert_eq!(
+            runtime.text_state.voice_volume, 80,
+            "modern 2:50 must not overwrite voice_volume"
+        );
     }
 
     #[test]

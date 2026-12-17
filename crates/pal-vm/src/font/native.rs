@@ -617,14 +617,32 @@ fn tokens(
 
 fn encoded_char(text: &[u8], position: usize, nls: Nls) -> Result<(char, usize), &'static str> {
     let first = text[position];
-    let length = if (0x81..=0x9f).contains(&first) || (0xe0..=0xfc).contains(&first) {
-        2
-    } else {
-        1
+    let length = match nls {
+        Nls::ShiftJis => {
+            if (0x81..=0x9f).contains(&first) || (0xe0..=0xfc).contains(&first) {
+                2
+            } else {
+                1
+            }
+        }
+        Nls::Gbk => {
+            if (0x81..=0xfe).contains(&first) {
+                2
+            } else {
+                1
+            }
+        }
+        Nls::Utf8 => match first {
+            0x00..=0x7f => 1,
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return Err("native font text is invalid in the configured code page"),
+        },
     };
     let bytes = text
         .get(position..position + length)
-        .ok_or("truncated native Shift-JIS character")?;
+        .ok_or("truncated native multibyte character")?;
     let decoded = nls
         .decode(bytes)
         .map_err(|_| "native font text is invalid in the configured code page")?;
@@ -907,6 +925,25 @@ mod tests {
         assert_eq!(
             &pixels[(3 * width as usize + 1) * 4..][..4],
             [255, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn encoded_tokens_handle_gbk_and_utf8_multibyte_characters_with_markup() {
+        // GBK bytes for "在<br>一" where lead bytes 0xD4 and 0xD2 fall outside Shift-JIS lead ranges.
+        let gbk_bytes = [0xd4, 0xda, b'<', b'b', b'r', b'>', 0xd2, 0xbb];
+        let gbk_tokens = tokens(&gbk_bytes, Nls::Gbk, PalFontProfile::Standard, false).unwrap();
+        assert_eq!(
+            gbk_tokens,
+            [Token::Glyph('在'), Token::Break, Token::Glyph('一')]
+        );
+
+        // UTF-8 3-byte CJK characters mixed with native <br> markup.
+        let utf8_bytes = "在<br>一".as_bytes();
+        let utf8_tokens = tokens(utf8_bytes, Nls::Utf8, PalFontProfile::Standard, false).unwrap();
+        assert_eq!(
+            utf8_tokens,
+            [Token::Glyph('在'), Token::Break, Token::Glyph('一')]
         );
     }
 }
