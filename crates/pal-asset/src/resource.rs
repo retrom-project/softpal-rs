@@ -238,13 +238,16 @@ impl ResourceManager {
 
     pub fn open_decrypting(&mut self, name: &str) -> Result<LoadedAsset> {
         let mut asset = self.open(name)?;
-        // Loose files and legacy PAC v1 archives store '$' tables in plaintext;
-        // only PAC v2 archives carry the encrypted dollar-file payload.
+        // PAC v2 archives carry encrypted '$'-prefixed payloads, whereas legacy
+        // PAC v1 archives store them in plaintext. Loose '$TEXT_LIST__' overlays
+        // (e.g. extracted directly from virtualized patch executables) may still
+        // be encrypted; detect them by checking whether the first record id at
+        // offset 0x10 decrypts from > 1 to <= 1.
         let needs_decrypt = match &asset.source {
             AssetSource::Pac { pac_path, .. } => {
                 !self.pacs.get(pac_path).is_some_and(PacArchive::is_legacy_v1)
             }
-            AssetSource::Loose { .. } => false,
+            AssetSource::Loose { .. } => is_encrypted_loose_text_list(&asset.bytes),
         };
         if needs_decrypt {
             decrypt_pal_dollar_file(name, &mut asset.bytes)?;
@@ -522,6 +525,23 @@ fn index_overlay_root(_root: &Path) -> HashMap<String, PathBuf> {
     HashMap::new()
 }
 
+fn is_encrypted_loose_text_list(bytes: &[u8]) -> bool {
+    if bytes.len() < 0x14 || !bytes.starts_with(b"$TEXT_LIST__") {
+        return false;
+    }
+    let raw_first_id = u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap());
+    if raw_first_id <= 1 {
+        return false;
+    }
+    let mut probe = [0u8; 0x14];
+    probe.copy_from_slice(&bytes[..0x14]);
+    if decrypt_pal_dollar_file("$TEXT_LIST__", &mut probe).is_err() {
+        return false;
+    }
+    let decrypted_first_id = u32::from_le_bytes(probe[0x10..0x14].try_into().unwrap());
+    decrypted_first_id <= 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,6 +618,50 @@ mod tests {
         let tip = patched.open("tip_01.pgd").unwrap();
         assert_eq!(tip.bytes, b"patch-tip");
         assert!(patched.is_from_overlay(&tip.source));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_decrypting_decrypts_encrypted_loose_text_list_and_keeps_plaintext() {
+        let dir = std::env::temp_dir().join(format!(
+            "pal-asset-loose-text-decrypt-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+
+        let mut plain = Vec::new();
+        plain.extend_from_slice(b"$TEXT_LIST__");
+        plain.extend_from_slice(&1u32.to_le_bytes());
+        plain.extend_from_slice(&0u32.to_le_bytes());
+        plain.extend_from_slice(b"hello\0\0\0");
+
+        // Encrypt using inverse of decrypt_pal_dollar_file for 4-byte aligned words.
+        let mut encrypted = plain.clone();
+        let aligned = (encrypted.len() - 0x10) & !3;
+        let mut rot: u32 = 4;
+        for off in (0x10..0x10 + aligned).step_by(4) {
+            let value = u32::from_le_bytes(encrypted[off..off + 4].try_into().unwrap())
+                ^ 0x084df873
+                ^ 0xff987dee;
+            encrypted[off..off + 4].copy_from_slice(&value.to_le_bytes());
+            let shift = rot & 7;
+            encrypted[off] = encrypted[off].rotate_right(shift);
+            rot = rot.wrapping_add(1);
+        }
+
+        // Encrypted loose $TEXT_LIST__ should be decrypted automatically.
+        std::fs::write(dir.join("data/Text.dat"), &encrypted).unwrap();
+        let mut manager = ResourceManager::new(&dir, Nls::Gbk);
+        manager.add_path("data");
+        let loaded_enc = manager.open_decrypting("Text.dat").unwrap();
+        assert_eq!(loaded_enc.bytes, plain);
+
+        // Plaintext loose $TEXT_LIST__ must not be double-decrypted.
+        std::fs::write(dir.join("data/Text.dat"), &plain).unwrap();
+        let loaded_plain = manager.open_decrypting("Text.dat").unwrap();
+        assert_eq!(loaded_plain.bytes, plain);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
