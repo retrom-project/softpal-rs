@@ -131,6 +131,7 @@ mod tests {
             file_dat: asset("File.dat", vec![]),
             text_dat: asset("Text.dat", vec![]),
             text_overlay: Default::default(),
+            text_hook: Default::default(),
             mem_dat: asset("Mem.dat", vec![]),
             point_dat: asset("Point.dat", vec![]),
             graphic_dat: None,

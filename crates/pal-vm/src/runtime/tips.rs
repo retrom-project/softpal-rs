@@ -1180,6 +1180,7 @@ mod tests {
             file_dat: empty_asset("File.dat"),
             text_dat: empty_asset("Text.dat"),
             text_overlay: Default::default(),
+            text_hook: Default::default(),
             mem_dat: empty_asset("Mem.dat"),
             point_dat: empty_asset("Point.dat"),
             graphic_dat: None,

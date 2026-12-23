@@ -204,6 +204,7 @@ mod tests {
             file_dat: asset("File.dat", Vec::new()),
             text_dat: asset("Text.dat", Vec::new()),
             text_overlay: Default::default(),
+            text_hook: Default::default(),
             mem_dat: asset("Mem.dat", Vec::new()),
             point_dat: asset("Point.dat", Vec::new()),
             graphic_dat: None,

@@ -1807,6 +1807,19 @@ impl ScriptRuntime {
         self.ensure_wait_mark_sheet(resource_manager);
     }
 
+    /// Prioritize the host-configured TrueType font (such as the bundled CJK face)
+    /// over legacy Shift-JIS bitmap fonts and script-selected Japanese faces.
+    pub fn enable_font_priority(&mut self, preferred_font: Option<&Path>) {
+        if let Some(path) = preferred_font {
+            if self.loaded_face_path.as_deref() != Some(path) {
+                let _ = self.load_face(Some(path.to_path_buf()));
+            }
+        }
+        self.font_state.set_bitmap_text_enabled(false);
+        self.style_faces_enabled = false;
+        self.invalidate_text_layout();
+    }
+
     /// Load `path` as the text face, remembering it as the active one.
     ///
     /// Returns whether a face was loaded.
@@ -18015,12 +18028,15 @@ impl ScriptRuntime {
         if let Some(overridden) = assets.text_overlay.resolve(offset, &assets.text_dat.bytes) {
             return Some(overridden);
         }
+        if let Some(hooked) = assets.text_hook.resolve_offset(offset) {
+            return Some(hooked.to_owned());
+        }
         let text_nls = if assets.text_overlay.fallback_base_sjis() {
             Nls::ShiftJis
         } else {
             nls
         };
-        read_text_record_string(
+        let resolved = read_text_record_string(
             &assets.text_dat.bytes,
             offset,
             text_nls,
@@ -18028,7 +18044,11 @@ impl ScriptRuntime {
         )
         .map(|text| select_text_field(text, self.text_lang, assets.text_dat_multilingual))
         .or_else(|| read_c_string(&assets.text_dat.bytes, offset, text_nls))
-        .or_else(|| read_c_string(&assets.file_dat.bytes, offset, nls))
+        .or_else(|| read_c_string(&assets.file_dat.bytes, offset, nls))?;
+        if let Some(hooked) = assets.text_hook.resolve_text(&resolved) {
+            return Some(hooked);
+        }
+        Some(resolved)
     }
 
     fn resolve_resource_string(&self, value: i32, assets: &CoreAssets, nls: Nls) -> Option<String> {
@@ -22044,6 +22064,7 @@ mod tests {
             file_dat: empty_asset("File.dat"),
             text_dat: empty_asset("Text.dat"),
             text_overlay: Default::default(),
+            text_hook: Default::default(),
             mem_dat: empty_asset("Mem.dat"),
             point_dat: empty_asset("Point.dat"),
             graphic_dat: None,
@@ -22232,6 +22253,7 @@ mod tests {
             file_dat: empty_asset("File.dat"),
             text_dat: empty_asset("Text.dat"),
             text_overlay: Default::default(),
+            text_hook: Default::default(),
             mem_dat: empty_asset("Mem.dat"),
             point_dat: empty_asset("Point.dat"),
             graphic_dat: None,
@@ -23600,6 +23622,7 @@ mod tests {
                 },
             },
             text_overlay: Default::default(),
+            text_hook: Default::default(),
             mem_dat: LoadedAsset {
                 name: "Mem.dat".to_owned(),
                 bytes: Vec::new(),
@@ -25527,5 +25550,72 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_script_string_applies_text_hook_by_record_and_text_without_overlay() {
+        let mut text_dat = Vec::new();
+        text_dat.extend_from_slice(b"$TEXT_LIST__");
+        text_dat.extend_from_slice(&3u32.to_le_bytes());
+        let first_offset = text_dat.len();
+        text_dat.extend_from_slice(&10u32.to_le_bytes());
+        text_dat.extend_from_slice(&[0x82, 0xA0, 0x00]); // SJIS U+3042
+        let second_offset = text_dat.len();
+        text_dat.extend_from_slice(&11u32.to_le_bytes());
+        text_dat.extend_from_slice(&[0x82, 0xA2, 0x00]); // SJIS U+3044
+        let third_offset = text_dat.len();
+        text_dat.extend_from_slice(&12u32.to_le_bytes());
+        text_dat.extend_from_slice(&[0x82, 0xA4, 0x00]); // SJIS U+3046
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(crate::assets::text_hook::TEXT_HOOK_MAGIC);
+        payload.extend_from_slice(&crate::assets::text_hook::TEXT_HOOK_VERSION.to_le_bytes());
+        payload.extend_from_slice(
+            &crate::assets::text_hook::TEXT_HOOK_FLAG_FONT_PRIORITY.to_le_bytes(),
+        );
+        // speakers: 0
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        // by_id: 1 ("10" -> "\u{4F60}\u{597D}")
+        let translated_id = "\u{4F60}\u{597D}";
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(b"10");
+        payload.extend_from_slice(&(translated_id.len() as u32).to_le_bytes());
+        payload.extend_from_slice(translated_id.as_bytes());
+        // by_text: 1 ("\u{3044}" -> "\u{4E16}\u{754C}")
+        let orig_text = "\u{3044}";
+        let translated_text = "\u{4E16}\u{754C}";
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&(orig_text.len() as u32).to_le_bytes());
+        payload.extend_from_slice(orig_text.as_bytes());
+        payload.extend_from_slice(&(translated_text.len() as u32).to_le_bytes());
+        payload.extend_from_slice(translated_text.as_bytes());
+
+        let mut hook = crate::assets::TextHook::parse(&payload).expect("valid RTXTTHK1");
+        hook.bind_text_dat(&text_dat, false);
+
+        let (mut assets, _) = empty_core_assets(false);
+        assets.text_dat.bytes = text_dat;
+        assets.text_hook = hook;
+        let mut vm = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
+        vm.style_faces_enabled = true;
+        vm.enable_font_priority(None);
+        assert!(!vm.style_faces_enabled);
+
+        assert_eq!(
+            vm.resolve_script_string(first_offset as i32, &assets, Nls::ShiftJis)
+                .as_deref(),
+            Some(translated_id)
+        );
+        assert_eq!(
+            vm.resolve_script_string(second_offset as i32, &assets, Nls::ShiftJis)
+                .as_deref(),
+            Some(translated_text)
+        );
+        assert_eq!(
+            vm.resolve_script_string(third_offset as i32, &assets, Nls::ShiftJis)
+                .as_deref(),
+            Some("\u{3046}")
+        );
     }
 }

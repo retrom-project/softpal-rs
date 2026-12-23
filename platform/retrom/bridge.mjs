@@ -52,6 +52,35 @@ export async function create(options) {
     module._sena_host_destroy(handle);
     throw new Error('SOFTPAL_SOUND_API_INVALID');
   }
+  if (options.textHook != null) {
+    const hookBytes = options.textHook instanceof Uint8Array
+      ? options.textHook
+      : ArrayBuffer.isView(options.textHook)
+        ? new Uint8Array(options.textHook.buffer, options.textHook.byteOffset, options.textHook.byteLength)
+        : options.textHook instanceof ArrayBuffer
+          ? new Uint8Array(options.textHook)
+          : null;
+    if (!hookBytes || !hookBytes.byteLength || typeof module._sena_host_set_text_hook !== 'function') {
+      module._sena_host_destroy(handle);
+      throw new Error('SOFTPAL_TEXT_HOOK_INVALID');
+    }
+    const hookPtr = module._malloc(hookBytes.byteLength);
+    if (!hookPtr) {
+      module._sena_host_destroy(handle);
+      throw new Error('SOFTPAL_TEXT_HOOK_INVALID');
+    }
+    let hookOk = 0;
+    try {
+      module.HEAPU8.set(hookBytes, hookPtr);
+      hookOk = module._sena_host_set_text_hook(handle, hookPtr, hookBytes.byteLength);
+    } finally {
+      module._free(hookPtr);
+    }
+    if (hookOk !== 1) {
+      module._sena_host_destroy(handle);
+      throw new Error('SOFTPAL_TEXT_HOOK_INVALID');
+    }
+  }
   module._sena_host_set_scene_rendering(handle,1);
   module._sena_host_set_scene_gpu_crossfades(handle,1);
   const renderer=createRenderer(module,canvas,options.onFailure);

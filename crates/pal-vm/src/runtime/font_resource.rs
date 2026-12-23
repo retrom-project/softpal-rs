@@ -79,6 +79,7 @@ mod tests {
             file_dat: empty(),
             text_dat: empty(),
             text_overlay: Default::default(),
+            text_hook: Default::default(),
             mem_dat: empty(),
             point_dat: empty(),
             graphic_dat: None,

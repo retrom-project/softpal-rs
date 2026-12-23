@@ -52,6 +52,9 @@ void sena_host_mouse_button(void *handle, uint32_t button, int32_t pressed);
 /* Select before the first step: 0=auto, 1=combined SE load/play, 2=preloaded SE.
  * Returns 1 on success, 0 for a null handle or invalid mode. */
 int32_t sena_host_set_sound_api(void *handle, int32_t mode);
+/* Install an in-memory binary RTXTTHK1 text hook dictionary before the first step.
+ * Returns 1 on success, 0 for a null handle or malformed payload. */
+int32_t sena_host_set_text_hook(void *handle, const uint8_t *bytes, size_t byte_len);
 /* Scene mode skips full-frame CPU composition. Texture pointers remain valid
  * until the next step, mode change or destroy. Upload before advancing the host.
  * Texture id 0 in a draw denotes a solid white texture. Quads use logical

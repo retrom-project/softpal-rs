@@ -34,6 +34,7 @@ mod tests {
                 file_dat: empty("File.dat"),
                 text_dat: empty("Text.dat"),
                 text_overlay: Default::default(),
+                text_hook: Default::default(),
                 mem_dat: empty("Mem.dat"),
                 point_dat: empty("Point.dat"),
                 graphic_dat: None,

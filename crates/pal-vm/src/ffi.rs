@@ -590,6 +590,33 @@ pub extern "C" fn sena_host_set_sound_api(handle: *mut c_void, mode: i32) -> i32
     1
 }
 
+/// Installs an in-memory binary `RTXTTHK1` text hook table on a host handle.
+/// Returns 1 on success, 0 on null handle or invalid payload.
+#[no_mangle]
+pub unsafe extern "C" fn sena_host_set_text_hook(
+    handle: *mut c_void,
+    bytes: *const u8,
+    byte_len: usize,
+) -> i32 {
+    let Some(host) = host_from_handle(handle) else {
+        return 0;
+    };
+    if bytes.is_null() || byte_len == 0 {
+        return 0;
+    }
+    let slice = std::slice::from_raw_parts(bytes, byte_len);
+    match crate::assets::TextHook::parse(slice) {
+        Ok(hook) => {
+            host.engine.set_text_hook(hook);
+            1
+        }
+        Err(err) => {
+            eprintln!("sena_host_set_text_hook failed: {err:#}");
+            0
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn sena_host_touch(handle: *mut c_void, phase: i32, x: f64, y: f64) {
     let Some(host) = host_from_handle(handle) else {

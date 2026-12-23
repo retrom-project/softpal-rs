@@ -8,8 +8,10 @@ use crate::config::SystemDat;
 pub(crate) mod native_profile;
 mod native_product;
 mod native_title;
+pub mod text_hook;
 pub mod text_overlay;
 pub use native_profile::NativeBuild;
+pub use text_hook::TextHook;
 pub use text_overlay::TextOverlay;
 
 #[derive(Debug)]
@@ -25,6 +27,7 @@ pub struct CoreAssets {
     pub file_dat: LoadedAsset,
     pub text_dat: LoadedAsset,
     pub text_overlay: TextOverlay,
+    pub text_hook: TextHook,
     pub mem_dat: LoadedAsset,
     pub point_dat: LoadedAsset,
     pub graphic_dat: Option<LoadedAsset>,
@@ -141,6 +144,7 @@ impl CoreAssets {
             file_dat,
             text_dat,
             text_overlay,
+            text_hook: TextHook::default(),
             mem_dat,
             point_dat,
             graphic_dat,
