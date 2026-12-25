@@ -38,6 +38,7 @@ mod tests {
             file_dat: asset("File.dat", Vec::new()),
             text_dat: asset("Text.dat", b"first choice\0second choice\0".to_vec()),
             text_overlay: Default::default(),
+            text_hook: Default::default(),
             mem_dat: asset("Mem.dat", Vec::new()),
             point_dat: asset("Point.dat", points.clone()),
             graphic_dat: None,

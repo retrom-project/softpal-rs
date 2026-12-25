@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use pal_asset::{Nls, ResourceManager};
 
-use crate::assets::CoreAssets;
+use crate::assets::{CoreAssets, TextHook};
 use crate::audio::{AudioConfig, AudioHandle, AudioSystem, PalSoundGroup};
 use crate::config::{
     infer_logical_size_from_resources, ini_explicit_graphics_size, ini_graphics_size,
@@ -111,6 +111,21 @@ impl Engine {
     pub fn set_sound_api(&mut self, preloaded: Option<bool>) {
         if let Some(runtime) = &mut self.runtime {
             runtime.set_sound_api(preloaded);
+        }
+    }
+
+    /// Attaches an in-memory `RTXTTHK1` text hook dictionary and optionally enables
+    /// host font priority so bundled CJK TrueType faces override legacy bitmap fonts.
+    pub fn set_text_hook(&mut self, mut hook: TextHook) {
+        let enable_font_priority = hook.is_active() && hook.font_priority();
+        if let Some(core_assets) = self.core_assets.as_mut() {
+            hook.bind_text_dat(&core_assets.text_dat.bytes, core_assets.text_dat_multilingual);
+            core_assets.text_hook = hook;
+        }
+        if enable_font_priority {
+            if let Some(runtime) = self.runtime.as_mut() {
+                runtime.enable_font_priority(self.config.font_file.as_deref());
+            }
         }
     }
 
