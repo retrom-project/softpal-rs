@@ -1,4 +1,5 @@
 import {mountGameTree, restoreFiles, collectFiles} from './filesystem.mjs';
+import {createAsyncIoGuard} from './io-guard.mjs';
 import {createRenderer} from './renderer.mjs';
 
 export const abi = 'softpal-host-v1';
@@ -35,7 +36,9 @@ export async function create(options) {
     progress++; revision++;
     savedImage = image(width, height, rgba);
   };
-  mountGameTree(module, files, readFile, () => stopped, options.overlayRoots ?? []);
+  const ioGuard = createAsyncIoGuard(() => performance.now());
+  const trackedReadFile = ioGuard.wrapReadFile(readFile);
+  mountGameTree(module, files, trackedReadFile, () => stopped, options.overlayRoots ?? []);
   module.FS.mkdirTree('/game/save');
   module.FS.mount(module.MEMFS, {}, '/game/save');
   restoreFiles(module.FS, '/game/save', restore, identity, 'softpal-save-files');
@@ -192,24 +195,39 @@ export async function create(options) {
   };
   for (const type of ['pointermove','pointerdown','pointerup','pointercancel']) listen(type, event => {
     event.preventDefault();
-    if (type === 'pointerdown') {canvas.focus(); void audio.resume();}
-    const [x,y] = position(event), button = event.button === 2 ? 1 : event.button === 1 ? 2 : 0;
+    const button = event.button === 2 ? 1 : event.button === 1 ? 2 : 0;
+    if (type === 'pointerdown') {
+      canvas.focus();
+      void audio.resume();
+      if (!ioGuard.allowPointerDown(button)) return;
+    } else if (type === 'pointermove') {
+      if (!ioGuard.allowPointerMove()) return;
+    } else if (!ioGuard.allowPointerUp(button)) {
+      return;
+    }
+    const [x,y] = position(event);
+    const busyMove = type !== 'pointermove' && ioGuard.isBusy();
     void enqueue(() => {
-      module._sena_host_mouse_move(handle, x, y);
+      if (!busyMove) module._sena_host_mouse_move(handle, x, y);
       if (type !== 'pointermove') module._sena_host_mouse_button(handle, button, type === 'pointerdown' ? 1 : 0);
     });
   });
   const keys = new Set();
   for (const type of ['keydown','keyup']) listen(type, event => {
     event.preventDefault();
-    if (type === 'keydown') keys.add(event.key); else keys.delete(event.key);
-    void enqueue(() => module.ccall('sena_host_key', null, ['number','string','number'], [handle,event.key,type === 'keydown' ? 1 : 0]));
+    const down = type === 'keydown';
+    if (down ? !ioGuard.allowKeyDown(event.key) : !ioGuard.allowKeyUp(event.key)) return;
+    if (down) keys.add(event.key); else keys.delete(event.key);
+    void enqueue(() => module.ccall('sena_host_key', null, ['number','string','number'], [handle,event.key,down ? 1 : 0]));
   });
   listen('contextmenu', event => event.preventDefault());
-  const release = () => enqueue(() => {
-    for (const key of keys) module.ccall('sena_host_key', null, ['number','string','number'], [handle,key,0]);
-    keys.clear(); for (let button = 0; button < 3; button++) module._sena_host_mouse_button(handle, button, 0);
-  });
+  const release = () => {
+    ioGuard.reset();
+    return enqueue(() => {
+      for (const key of keys) module.ccall('sena_host_key', null, ['number','string','number'], [handle,key,0]);
+      keys.clear(); for (let button = 0; button < 3; button++) module._sena_host_mouse_button(handle, button, 0);
+    });
+  };
   listen('blur', () => {void release();});
   const step = async () => {
     if (stopped || paused) return;
@@ -219,7 +237,17 @@ export async function create(options) {
         if (stopped || paused) return 0;
         if (audio.state === 'running') pumpAudio(0);
         const stepStart = performance.now();
-        const result = await module.ccall('sena_host_step', 'number', ['number','number'], [handle,dt], {async:true});
+        ioGuard.beginStep();
+        let result = 0;
+        let stallMs = 0;
+        try {
+          result = await module.ccall('sena_host_step', 'number', ['number','number'], [handle,dt], {async:true});
+        } finally {
+          stallMs = ioGuard.endStep();
+        }
+        if (stallMs > 0) {
+          lastFrame = Math.min(performance.now(), lastFrame + stallMs);
+        }
         if (performance.now() - stepStart > 45) audioBurstUntil = performance.now() + AUDIO_BURST_HOLD_MS;
         if (stopped) return result;
         pumpAudio(dt);
